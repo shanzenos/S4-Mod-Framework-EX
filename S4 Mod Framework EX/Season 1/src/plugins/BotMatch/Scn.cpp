@@ -39,7 +39,7 @@ struct Reader
 };
 
 struct Mesh { std::vector<float> verts; std::vector<uint16_t> faces; };
-struct Node { std::string name, parent; float m[16]; bool hasMesh; Mesh mesh; bool isBox; float box[16]; };
+struct Node { std::string name, parent; float m[16]; int anims; bool hasMesh; Mesh mesh; bool isBox; float box[16]; };
 
 // Several nodes may share a name, so nodes are kept in file order and parents resolve to the first match
 struct Scene
@@ -72,7 +72,7 @@ static void ReadAnimation(Reader& r, float version, bool isMesh)
     }
 }
 
-static void ReadMesh(Reader& r, float version, Mesh& mesh, bool keep)
+static uint32_t ReadMesh(Reader& r, float version, Mesh& mesh, bool keep)
 {
     r.U32();
     float texVersion = r.F32();
@@ -84,11 +84,11 @@ static void ReadMesh(Reader& r, float version, Mesh& mesh, bool keep)
         r.U32(); r.U32();
     }
     uint32_t nv = r.U32();
-    if ((uint64_t)nv * 12 > r.n) { r.bad = true; return; }
+    if ((uint64_t)nv * 12 > r.n) { r.bad = true; return 0; }
     if (keep && r.Has(nv * 12)) { mesh.verts.resize(nv * 3); r.Floats(mesh.verts.data(), nv * 3); }
     else r.Skip((uint64_t)nv * 12);
     uint32_t nf = r.U32();
-    if ((uint64_t)nf * 6 > r.n) { r.bad = true; return; }
+    if ((uint64_t)nf * 6 > r.n) { r.bad = true; return 0; }
     if (keep && r.Has(nf * 6)) { mesh.faces.resize(nf * 3); memcpy(mesh.faces.data(), r.d + r.p, nf * 6); r.p += nf * 6; }
     else r.Skip((uint64_t)nf * 6);
     r.Skip((uint64_t)r.U32() * 12);
@@ -104,6 +104,7 @@ static void ReadMesh(Reader& r, float version, Mesh& mesh, bool keep)
     }
     uint32_t anims = r.U32();
     for (uint32_t i = 0; i < anims && !r.bad; i++) ReadAnimation(r, version, true);
+    return anims;
 }
 
 static std::string Lower(const std::string& name)
@@ -133,17 +134,24 @@ static void Multiply(const float* a, const float* b, float* out)
             out[i * 4 + j] = a[i * 4] * b[j] + a[i * 4 + 1] * b[4 + j] + a[i * 4 + 2] * b[8 + j] + a[i * 4 + 3] * b[12 + j];
 }
 
-// A node's world matrix is its own matrix times each parent's up the chain
-static void WorldMatrix(const Scene& scene, const Node& node, float* out)
+// Meshes and bones without an animation track are placed as stored, their node matrix is not applied
+static const float* LocalMatrix(const Node& node)
 {
-    memcpy(out, node.m, sizeof(node.m));
+    static const float identity[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    return node.anims == 0 ? identity : node.m;
+}
+
+// A node's world matrix is its own matrix times each parent's up the chain
+static void WorldMatrix(const Scene& scene, const Node& node, float* out, bool stored = false)
+{
+    memcpy(out, stored ? node.m : LocalMatrix(node), sizeof(node.m));
     const Node* n = &node;
     for (int depth = 0; depth < 64; depth++)
     {
         const Node* p = n->parent.empty() ? 0 : scene.Find(n->parent);
         if (!p || p == n) break;
         float t[16];
-        Multiply(out, p->m, t);
+        Multiply(out, stored ? p->m : LocalMatrix(*p), t);
         memcpy(out, t, sizeof(t));
         n = p;
     }
@@ -192,11 +200,13 @@ static void BlastPivots(const Scene& scene, const Node& node, std::vector<Vec3>&
     const Node* n = &node;
     for (int depth = 0; depth < 64 && n; depth++)
     {
-        float w[16];
+        // Parts may sit on the placed or the stored transform, so both are candidates
+        float w[16], s[16];
         WorldMatrix(scene, *n, w);
+        WorldMatrix(scene, *n, s, true);
         const float* m = n->m;
-        Vec3 world = { w[12], w[13], w[14] }, local = { m[12], m[13], m[14] };
-        for (const Vec3& p : { world, local })
+        Vec3 world = { w[12], w[13], w[14] }, stored = { s[12], s[13], s[14] }, local = { m[12], m[13], m[14] };
+        for (const Vec3& p : { world, stored, local })
         {
             // Zero offsets and repeats say nothing about which object this is
             if (fabsf(p.x) + fabsf(p.y) + fabsf(p.z) < 1.0f) continue;
@@ -233,6 +243,7 @@ bool ScnLoadCollision(const uint8_t* data, size_t size, std::vector<Tri>& out, s
         r.F32();
         r.Floats(node.m, 16);
         float version = r.F32();
+        node.anims = -1;
         node.hasMesh = false;
         node.isBox = false;
         if (r.bad) break;
@@ -248,7 +259,7 @@ bool ScnLoadCollision(const uint8_t* data, size_t size, std::vector<Tri>& out, s
             bool keep = IsColliderName(node.name);
             bool shot = shots && IsShotOnlyName(node.name);
             bool wire = wires && IsWireName(node.name);
-            ReadMesh(r, version, node.mesh, keep || shot || wire);
+            node.anims = (int)ReadMesh(r, version, node.mesh, keep || shot || wire);
             node.hasMesh = keep || shot || wire;
             if (keep) collision.push_back(index);
             if (shot) shotOnly.push_back(index);
@@ -257,6 +268,7 @@ bool ScnLoadCollision(const uint8_t* data, size_t size, std::vector<Tri>& out, s
         else if (tag == TAG_BONE)
         {
             uint32_t anims = r.U32();
+            node.anims = (int)anims;
             for (uint32_t a = 0; a < anims && !r.bad; a++) ReadAnimation(r, version, false);
         }
         else if (tag == TAG_SHAPE) r.Skip((uint64_t)r.U32() * 24);
