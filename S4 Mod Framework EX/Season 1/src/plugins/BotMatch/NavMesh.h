@@ -73,9 +73,10 @@ public:
     // team keeps the route out of areas that kill that team, -1 ignores them.
     // Wall jumps are only taken with wallJumps set. padWeight scales what each jump pad launch costs,
     // a launch that is the only way on is still taken however high it is.
+    // variety != 0 spreads equal-cost routes per search
     bool FindPath(const Vec3& from, const Vec3& to, std::vector<NavPoint>& out, int* goalNode = 0,
                   const std::vector<uint64_t>* avoid = 0, bool* complete = 0, const Sight* sight = 0, int team = -1,
-                  bool wallJumps = false, float padWeight = NAV_PAD_WEIGHT) const;
+                  bool wallJumps = false, float padWeight = NAV_PAD_WEIGHT, uint32_t variety = 0) const;
 
     // Adds kicks off walls up onto higher floors that are otherwise a long way round. Not saved with the mesh.
     // Call before SetAreas so steps through deadly areas get marked on them too. Returns how many were added.
@@ -91,6 +92,8 @@ public:
 
     // Marks the nodes inside areas that kill some teams. Not saved with the mesh.
     void SetAreas(const std::vector<NavArea>& areas);
+    // Marks nodes near hazard triangles (wires) and their edges as lethal; call after SetAreas
+    void SetHazards(const std::vector<Tri>& hazards, float radius);
     // The node lies in an area that kills the team
     bool Deadly(int node, int team) const;
 

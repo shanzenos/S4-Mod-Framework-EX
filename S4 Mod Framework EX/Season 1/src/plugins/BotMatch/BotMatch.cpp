@@ -9,74 +9,28 @@
 #include "MapNav.h"
 #include "BotNav.h"
 #include "BotBrain.h"
+#include "BotShared.h"
 
 #pragma comment(lib, "user32.lib")
 
-static const S4PluginApi* api;
-#define BOT_LOG(...) do { if (api) api->Log("BotMatch", __VA_ARGS__); } while (0)
+const S4PluginApi* api;
 
-static const uintptr_t ADDR_CREATE_ACTOR    = 0x9F7210;
-static const uintptr_t ADDR_FIND_AREA       = 0x4848A0;
-static const uintptr_t ADDR_REGISTER_ACTOR  = 0x4D7EC0;
-static const uintptr_t ADDR_SPAWN_HELPER_VT = 0xF730FC;
 static const uintptr_t ADDR_SET_TEAM        = 0x4BB970;
-static const uintptr_t ADDR_ACTOR_MGR_PTR   = 0x10E1908;
+const uintptr_t ADDR_ACTOR_MGR_PTR   = 0x10E1908;
 static const uintptr_t OFF_ACTOR_POS        = 0x294;
 static const uintptr_t OFF_ACTOR_TEAM       = 0x4C;
-static const char*     AREA_NAME            = "BotMatch_Spawn";
 static const uint32_t  ITEM_SWORD           = 2000001;
 
-typedef void  (__fastcall* CreateActorFn)(void* helper, void* edx, int team, char male);
-typedef void* (__fastcall* FindAreaFn)(void* self, void* edx, const char* name);
-typedef void  (__fastcall* RegisterActorFn)(void* self, void* edx, void* actor, int flag);
 
-static CreateActorFn   CreateActor;
-static FindAreaFn      OrigFindArea;
-static RegisterActorFn OrigRegisterActor;
 
-// The game's string layout: proxy, 16 byte buffer, size, reserve
-struct GameString { uint32_t proxy; char buf[16]; uint32_t size; uint32_t res; };
-
-// Spawn helper the game reads the area name and spawn spread from
-struct Helper { void* vtbl; uint8_t pad[0x100]; };
-
-static void* g_vtable[0x40];
-static void* g_area = g_vtable;
-static float g_spawnPos[3];
-static float g_spawnRot[3];
-static void*  g_bot;
-static bool   g_spawning;
-struct PendingBot { void* actor; DWORD at; };
-static const int MAX_PENDING = 16;
-static PendingBot g_pending[MAX_PENDING];
-
-static void* __fastcall AreaNop(void*) { return 0; }
-static void* __fastcall AreaPos(void*, void*, float* out) { memcpy(out, g_spawnPos, sizeof(g_spawnPos)); return out; }
-static void* __fastcall AreaRot(void*, void*, float* out) { memcpy(out, g_spawnRot, sizeof(g_spawnRot)); return out; }
-
-static void* __fastcall HookFindArea(void* self, void* edx, const char* name)
-{
-    if (g_spawning && name && strcmp(name, AREA_NAME) == 0) return &g_area;
-    return OrigFindArea(self, edx, name);
-}
-
-// The actor registered during our CreateActor call is the bot. The game can also re-register
-// actors it already has while doing so, those are ours and are skipped.
-static bool IsOwnedActor(void* actor);
-static void __fastcall HookRegisterActor(void* self, void* edx, void* actor, int flag)
-{
-    if (g_spawning && !g_bot && !IsOwnedActor(actor)) g_bot = actor;
-    OrigRegisterActor(self, edx, actor, flag);
-}
-
-static bool GetPos(void* actor, float* out)
+bool GetPos(void* actor, float* out)
 {
     if (!api->ReadMemory((char*)actor + OFF_ACTOR_POS, out, 12)) return false;
     return _finite(out[0]) && _finite(out[1]) && _finite(out[2]);
 }
 
 // Team objects the game keeps; the actor's team field points at one of them
-static int GetTeams(void** out, int cap)
+int GetTeams(void** out, int cap)
 {
     int n = 0;
     __try
@@ -100,7 +54,7 @@ static void* WeaponContainer(void* actor)
 }
 
 // The actor's current action object is at +0x10 and its id at +0x10 of that
-static int ActionId(void* actor)
+int ActionId(void* actor)
 {
     char* act = 0;
     int id = -1;
@@ -110,14 +64,14 @@ static int ActionId(void* actor)
 }
 
 // Rebuilds the weapon attachments and puts the actor in action 3, as the remote player spawn does at its end
-static int RefreshWeapons(void* actor)
+int RefreshWeapons(void* actor)
 {
     __try { ((void (__fastcall*)(void*))0x458670)(actor); return 1; }
     __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
 }
 
 // Switches the actor to the action with the given id
-static int SetActionById(void* actor, int id)
+int SetActionById(void* actor, int id)
 {
     __try
     {
@@ -129,23 +83,12 @@ static int SetActionById(void* actor, int id)
     __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
 }
 
-static const int STATE_GHOST       = 1;
-static const int STATE_RESPAWN     = 2;
-static const int STATE_NORMAL      = 5;
-static const int STATE_DEATH       = 28;
-static const int STATE_DESTRUCTION = 30;
-static const int STATE_AIRBORNE    = 8;
-static const int STATE_MOVING      = 6;
-static const int STATE_SIT         = 7;
-static const int STATE_FASTRUN     = 21;
-static const int STATE_RELOAD      = 25;
-static const DWORD RESPAWN_MS      = 5000;
 
 // Bots wait as long as the local player takes from going down to respawning
-static DWORD g_respawnMs = RESPAWN_MS;
+DWORD g_respawnMs = RESPAWN_MS;
 
 // Switches the actor's state right away, without the checks player actions go through
-static bool EnterState(void* actor, int id)
+bool EnterState(void* actor, int id)
 {
     __try
     {
@@ -158,532 +101,77 @@ static bool EnterState(void* actor, int id)
 }
 
 static uint32_t g_rng = 0x9E3779B9;
-static uint32_t Rand()
+uint32_t Rand()
 {
     g_rng = g_rng * 1664525u + 1013904223u + GetTickCount();
     return g_rng >> 8;
 }
 
-// Position lists of the area manager, each entry tagged with a team key. An index past
-// the end of a team's list gives its first entry.
-static const uintptr_t ADDR_AREA_MGR_PTR = 0x10E1940;
-static const uintptr_t ADDR_STANDBY_POS  = 0x482D00;
-static const uintptr_t ADDR_SPAWN_POS    = 0x4831D0;
-static const uintptr_t ADDR_ROUND_POS    = 0x4834A0;
-static const int MAX_POINTS = 32;
-typedef float Point3[3];
 
-static int AreaPoints(uintptr_t posFn, uint32_t key, Point3* pos, Point3* rot)
-{
-    typedef void (__fastcall* PosFn)(void*, void*, int, uint32_t, uint32_t, float*, float*);
-    int n = 0;
-    __try
-    {
-        void* mgr = *(void**)ADDR_AREA_MGR_PTR;
-        if (!mgr) return 0;
-        for (int i = 0; i < MAX_POINTS; i++)
-        {
-            float p[3] = { 0, 0, 0 }, r[3] = { 0, 0, 1 };
-            ((PosFn)posFn)(mgr, 0, i, key, 0, p, r);
-            if (p[0] == 0 && p[1] == 0 && p[2] == 0) break;
-            if (i > 0 && memcmp(p, pos[0], sizeof(p)) == 0 && memcmp(r, rot[0], sizeof(r)) == 0) break;
-            memcpy(pos[n], p, sizeof(p));
-            memcpy(rot[n], r, sizeof(r));
-            n++;
-        }
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) {}
-    return n;
-}
 
-// Points handed out recently count as taken until the actor placed there shows up at it
-struct Claim { float pos[3]; DWORD at; void* owner; };
-static Claim g_claims[16];
-static const float POINT_CLEAR = 120.0f;
-// An actor standing on a point outweighs any number of claims on another
-static const int CROWD_ACTOR = 100;
 
-static int CrowdAt(const float* p, void* self);
+const uintptr_t ADDR_FIND_ACTOR_ID   = 0x4D9EB0;
+const uintptr_t ADDR_ROOM_STATE_PTR  = 0x10E1568;
+const uintptr_t OFF_ACTOR_ID_LO      = 0x40;
+const uintptr_t OFF_ACTOR_ID_HI      = 0x44;
 
-// Where the bot being spawned last appeared, picked only when no other point is free
-static const float* g_avoidSpawn;
+RosterBot g_roster[MAX_ROSTER];
 
-// One claim per actor, a new pick replaces its old one
-static void ClaimPoint(const float* p, void* owner)
-{
-    int slot = 0;
-    for (int i = 1; i < 16; i++) if ((int)(g_claims[i].at - g_claims[slot].at) < 0) slot = i;
-    for (int i = 0; owner && i < 16; i++) if (g_claims[i].owner == owner) slot = i;
-    memcpy(g_claims[slot].pos, p, 12);
-    g_claims[slot].at = GetTickCount();
-    g_claims[slot].owner = owner;
-}
-
-// Hands a claim made before the actor existed over to it
-static void OwnClaim(const float* p, void* owner)
-{
-    for (int i = 0; i < 16; i++)
-        if (!g_claims[i].owner && memcmp(g_claims[i].pos, p, 12) == 0) { g_claims[i].owner = owner; return; }
-}
-
-// Free floor on the same level around a point, further out the more tries fail
-static bool FreeSpotNear(const float* p, void* self, float* out)
-{
-    const NavMesh* mesh = MapNavGet();
-    for (int t = 0; mesh && t < 24; t++)
-    {
-        float a = (Rand() % 6283) / 1000.0f, r = POINT_CLEAR * (1 + t / 4);
-        Vec3 q = { p[0] + cosf(a) * r, p[1], p[2] + sinf(a) * r };
-        int node = mesh->Nearest(q);
-        if (node < 0) continue;
-        const Vec3& v = mesh->Node(node);
-        float dx = v.x - q.x, dz = v.z - q.z;
-        if (fabsf(v.y - p[1]) > 40.0f || dx * dx + dz * dz > 50.0f * 50.0f) continue;
-        float np[3] = { v.x, p[1] > v.y ? p[1] : v.y, v.z };
-        if (CrowdAt(np, self)) continue;
-        memcpy(out, np, 12);
-        return true;
-    }
-    return false;
-}
-
-// A random point of the list with nobody standing on it, else the least crowded one moved
-// aside onto free floor
-static bool PickPoint(uintptr_t posFn, uint32_t key, void* self, float* pos, float* rot)
-{
-    Point3 pts[MAX_POINTS], rots[MAX_POINTS];
-    int n = AreaPoints(posFn, key, pts, rots);
-    if (!n) return false;
-    int start = (int)(Rand() % (uint32_t)n), best = start, bestCrowd = 0x7FFFFFFF;
-    for (int k = 0; k < n; k++)
-    {
-        int i = (start + k) % n;
-        int c = CrowdAt(pts[i], self);
-        if (g_avoidSpawn)
-        {
-            float dx = pts[i][0] - g_avoidSpawn[0], dz = pts[i][2] - g_avoidSpawn[2];
-            if (dx * dx + dz * dz < POINT_CLEAR * POINT_CLEAR && fabsf(pts[i][1] - g_avoidSpawn[1]) < 150.0f) c++;
-        }
-        if (c < bestCrowd) { best = i; bestCrowd = c; }
-        if (!c) break;
-    }
-    memcpy(pos, pts[best], 12);
-    memcpy(rot, rots[best], 12);
-    float np[3];
-    if (bestCrowd && FreeSpotNear(pos, self, np)) memcpy(pos, np, 12);
-    else if (bestCrowd >= CROWD_ACTOR) BOT_LOG("every spawn point is taken, placing on an occupied one");
-    ClaimPoint(pos, self);
-    return true;
-}
-
-// Player spawn point for a team key, false when the map has none for it.
-// Round based modes use the round spawn areas, the others the in game ones.
-static bool SpawnPointFor(uint32_t teamKey, void* self, float* pos, float* rot)
-{
-    bool rounds = false;
-    __try { rounds = ((uint8_t (__fastcall*)(void*))0x45A860)(0) != 0; }
-    __except (EXCEPTION_EXECUTE_HANDLER) {}
-    return PickPoint(rounds ? ADDR_ROUND_POS : ADDR_SPAWN_POS, teamKey, self, pos, rot);
-}
-
-// Rule the client runs the room as; custom modes are already swapped to their base mode here
-static const uintptr_t ADDR_ROOM_MGR_PTR = 0x10F52C8;
-static uint32_t ClientRoomRule()
-{
-    __try
-    {
-        char* mgr = *(char**)ADDR_ROOM_MGR_PTR;
-        char* room = mgr ? *(char**)(mgr + 0x24) : 0;
-        return room ? (uint32_t)(*(uint8_t*)(room + 0xC) >> 4) : 0;
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
-}
-
-// Spawn key of the actor's team, 0xFF when unknown
-static uint32_t TeamKeyOf(void* actor)
-{
-    uint32_t key = 0xFF;
-    __try
-    {
-        void* teamObj = ((void* (__fastcall*)(void*))(*(void***)actor)[0x38 / 4])(actor);
-        if (teamObj) key = ((uint8_t (__fastcall*)(void*))0x41D1B0)((char*)teamObj + 8);
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) {}
-    return key;
-}
-
-// A team's spawn point. Free for all rooms (Battle Royal and modes running as it) may
-// use another team's points, since every player there shares them.
-static bool FindSpawnKey(uint32_t key, void* self, float* pos, float* rot)
-{
-    if (key != 0xFF && SpawnPointFor(key, self, pos, rot)) return true;
-    uint32_t rule = ClientRoomRule();
-    if (rule != S4_RULE_BATTLE_ROYAL) { BOT_LOG("no spawn point for team %u (rule %u)", key, rule); return false; }
-    const uint32_t others[4] = { 1, 2, 0, 3 };
-    for (uint32_t k : others)
-        if (k != key && SpawnPointFor(k, self, pos, rot)) return true;
-    return false;
-}
-
-static bool FindSpawn(void* actor, float* pos, float* rot)
-{
-    return FindSpawnKey(TeamKeyOf(actor), actor, pos, rot);
-}
-
-// Moves the actor to one of the map's player spawn points, the way the player spawn does
-static bool PlaceAtSpawn(void* actor)
-{
-    float pos[3], rot[3];
-    if (!FindSpawn(actor, pos, rot)) return false;
-    __try
-    {
-        ((void (__fastcall*)(void*, void*, float, float, float))0x457370)(actor, 0, pos[0], pos[1], pos[2]);
-        (*(void (__fastcall***)(void*, void*, float, float, float))actor)[0x88 / 4](actor, 0, rot[0], rot[1], rot[2]);
-        return true;
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
-}
-
-static bool FindStandby(uint32_t key, void* self, float* pos, float* rot);
-
-// Creates a bot actor at a spawn point of the given team key. CreateActor takes the team as
-// 1 = the local team, 2 = the other one. Idle bots go to the waiting room positions.
-static void* SpawnBot(void* local, uint32_t key, bool idle, bool female)
-{
-    float p[3], r[3] = { 0, 0, 1 };
-    uint32_t localKey = TeamKeyOf(local);
-    int team = key == localKey ? 1 : 2;
-    if (idle && FindStandby(key, 0, p, r)) {}
-    else if (!FindSpawnKey(key, 0, p, r))
-    {
-        if (!idle || !GetPos(local, p)) { BOT_LOG("no spawn for bot team key %u (local %u), not spawning", key, localKey); return 0; }
-        r[0] = 0; r[1] = 0; r[2] = 1;
-    }
-    memcpy(g_spawnPos, p, sizeof(p));
-    memcpy(g_spawnRot, r, sizeof(r));
-
-    Helper h;
-    memset(&h, 0, sizeof(h));
-    h.vtbl = (void*)ADDR_SPAWN_HELPER_VT;
-    GameString name = {};
-    strcpy(name.buf, AREA_NAME);
-    name.size = (uint32_t)strlen(AREA_NAME);
-    name.res = 15;
-    *(GameString**)((char*)&h + 0x10) = &name;
-
-    g_bot = 0;
-    g_spawning = true;
-    __try { CreateActor(&h, 0, team, female ? 0 : 1); }
-    __except (EXCEPTION_EXECUTE_HANDLER) { BOT_LOG("CreateActor faulted"); }
-    g_spawning = false;
-    if (!g_bot) { BOT_LOG("no bot actor was created for team key %u", key); return 0; }
-    OwnClaim(p, g_bot);
-    if (idle) return g_bot;
-    PlaceAtSpawn(g_bot);
-    for (int i = 0; i < MAX_PENDING; i++)
-        if (!g_pending[i].actor) { g_pending[i].actor = g_bot; g_pending[i].at = GetTickCount() + 500; break; }
-    return g_bot;
-}
-
-// Roster entries (21001) the server sent for bots. The lobby and scoreboard only list a
-// player when an actor with the same 64 bit id exists, so each bot actor gets its roster id.
-static const uint32_t BOT_ID_BASE = 1900000000;
-static const uintptr_t ADDR_ROSTER_HANDLER  = 0xACA090;
-static const uintptr_t ADDR_FIND_ACTOR_ID   = 0x4D9EB0;
-static const uintptr_t ADDR_ROSTER_TEAM     = 0xBCD500;
-static const uintptr_t ADDR_ROOM_STATE_PTR  = 0x10E1568;
-static const uintptr_t OFF_ACTOR_ID_LO      = 0x40;
-static const uintptr_t OFF_ACTOR_ID_HI      = 0x44;
-
-// Last state the room master's game sent for a bot
-struct HostBot { DWORD at; uint8_t gen, flags, slot; int action, life; float pos[3], vel[2], move[2], hp; };
-// gen counts the bot's lives on the master's game, so a puppet knows which life it shows
-// resume: this game took the bots over, the next actor appears where the old master's bot was
-// dressed: the costumes last put on dressedOn
-struct RosterBot { bool used; uint32_t lo; void* actor; DWORD nextTry; int tries; uint8_t team; uint32_t standbyKey; char name[32]; bool hasLast; float lastSpawn[3]; uint8_t gen; bool resume; HostBot host; void* dressedOn; uint32_t dressed[7]; };
-static const int MAX_ROSTER = 32;
-static RosterBot g_roster[MAX_ROSTER];
-
-// A waiting room position of the team that nobody stands on
-static bool FindStandby(uint32_t key, void* self, float* pos, float* rot)
-{
-    if (key == 0xFF) return false;
-    return PickPoint(ADDR_STANDBY_POS, key, self, pos, rot);
-}
-
-static void StandStill(void* actor);
-
-static bool PlaceAtStandby(void* actor, uint32_t key)
-{
-    float pos[3], rot[3];
-    if (!FindStandby(key, actor, pos, rot)) return false;
-    __try
-    {
-        ((void (__fastcall*)(void*, void*, float, float, float))0x457370)(actor, 0, pos[0], pos[1], pos[2]);
-        (*(void (__fastcall***)(void*, void*, float, float, float))actor)[0x88 / 4](actor, 0, rot[0], rot[1], rot[2]);
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
-    StandStill(actor);
-    BOT_LOG("bot %p to waiting room team %u at %.1f %.1f %.1f", actor, key, pos[0], pos[1], pos[2]);
-    return true;
-}
-
-typedef char (__fastcall* RosterFn)(void* self, void* edx, int a1, int a2, uint32_t* id,
-                                    uint8_t* team, uint8_t* mode, uint32_t* exp, void* name);
-static RosterFn OrigRoster;
-
-// Copies the nickname out of the packet's game string
-static void ReadGameString(const void* src, char* out, size_t cap)
-{
-    out[0] = 0;
-    __try
-    {
-        const GameString* s = (const GameString*)src;
-        if (s->size == 0 || s->size >= cap) return;
-        const char* text = s->res >= 16 ? *(const char* const*)s->buf : s->buf;
-        memcpy(out, text, s->size);
-        out[s->size] = 0;
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) { out[0] = 0; }
-}
-
-static char __fastcall HookRoster(void* self, void* edx, int a1, int a2, uint32_t* id,
-                                  uint8_t* team, uint8_t* mode, uint32_t* exp, void* name)
-{
-    char r = OrigRoster(self, edx, a1, a2, id, team, mode, exp, name);
-    uint32_t lo = 0, hi = 0;
-    uint8_t t = 0;
-    __try { lo = id[0]; hi = id[1]; t = *team; } __except (EXCEPTION_EXECUTE_HANDLER) { return r; }
-    if (lo >= BOT_ID_BASE && hi == 0)
-    {
-        char nick[32];
-        ReadGameString(name, nick, sizeof(nick));
-        BOT_LOG("roster bot id %u team %u name '%s'", lo, t, nick);
-        RosterBot* b = 0;
-        for (int i = 0; i < MAX_ROSTER && !b; i++)
-            if (g_roster[i].used && g_roster[i].lo == lo) b = &g_roster[i];
-        for (int i = 0; i < MAX_ROSTER && !b; i++)
-            if (!g_roster[i].used)
-            {
-                b = &g_roster[i];
-                b->used = true; b->lo = lo; b->actor = 0; b->nextTry = 0; b->tries = 0; b->standbyKey = 0xFF; b->hasLast = false;
-                b->gen = 0; b->resume = false; b->host = HostBot(); b->dressedOn = 0;
-            }
-        if (b)
-        {
-            b->team = t;
-            if (nick[0]) strcpy(b->name, nick);
-        }
-    }
-    return r;
-}
-
-// Nameplate text, the same setter the game uses for remote players
-static void SetActorName(void* actor, const char* name)
-{
-    if (!name[0]) return;
-    __try { ((void (__fastcall*)(void*, void*, const char*))0x4B8710)(actor, 0, name); }
-    __except (EXCEPTION_EXECUTE_HANDLER) { BOT_LOG("could not set name of %p", actor); }
-}
-
-static void* FindActorById(uint32_t lo, uint32_t hi)
-{
-    __try
-    {
-        void* mgr = *(void**)ADDR_ACTOR_MGR_PTR;
-        if (!mgr) return 0;
-        return ((void* (__fastcall*)(void*, void*, uint32_t, uint32_t))ADDR_FIND_ACTOR_ID)(mgr, 0, lo, hi);
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
-}
-
-// Team the game's roster holds for a player id, 0 when the player is not in the room
-static int RosterTeam(uint32_t lo, uint32_t hi)
+// Touchdown ball (rule +0xB0): pos at +0x24, holder id at +0x10 (0 = free)
+static const uintptr_t OFF_RULE = 0xB4;
+static const uintptr_t OFF_RULE_BALL = 0xB0;
+static const uintptr_t OFF_BALL_HOLDER = 0x10;
+static const uintptr_t OFF_BALL_POS = 0x24;
+static bool BallState(float* pos, uint64_t* holder)
 {
     __try
     {
         char* state = *(char**)ADDR_ROOM_STATE_PTR;
-        char* players = state ? *(char**)(state + 0xB4) : 0;
-        void* list = players ? *(void**)(players + 0x10) : 0;
-        if (!list) return 0;
-        return ((int (__fastcall*)(void*, void*, uint32_t, uint32_t))ADDR_ROSTER_TEAM)(list, 0, lo, hi);
+        char* rule = state ? *(char**)(state + OFF_RULE) : 0;
+        char* ball = rule ? *(char**)(rule + OFF_RULE_BALL) : 0;
+        if (!ball) return false;
+        float p[3];
+        memcpy(p, ball + OFF_BALL_POS, sizeof(p));
+        if (!(fabsf(p[0]) < 1e6f) || !(fabsf(p[1]) < 1e6f) || !(fabsf(p[2]) < 1e6f)) return false;
+        if (pos) memcpy(pos, p, sizeof(p));
+        if (holder) *holder = *(uint64_t*)(ball + OFF_BALL_HOLDER);
+        return true;
     }
-    __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
-// Room state the game keeps per player (0 alive, 3 spectating, 4 in the waiting room). Every client
-// sends its own state to the others, a bot has no client so each player's game sets it locally.
-// The result board leaves out players in state 3 or 4.
-static const uintptr_t ADDR_SET_ROOM_STATE = 0xBCD620;
-static const uint8_t ROOM_STATE_ALIVE = 0;
-static const uint8_t ROOM_STATE_LOBBY = 4;
-static void SetRoomState(uint32_t lo, uint8_t state)
-{
-    __try
-    {
-        char* st = *(char**)ADDR_ROOM_STATE_PTR;
-        char* players = st ? *(char**)(st + 0xB4) : 0;
-        void* list = players ? *(void**)(players + 0x10) : 0;
-        if (list) ((void (__fastcall*)(void*, void*, uint32_t, uint32_t, uint32_t))ADDR_SET_ROOM_STATE)(list, 0, lo, 0, state);
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) { BOT_LOG("could not set room state of bot %u", lo); }
-}
+
+
+void StandStill(void* actor);
+
+
+
+
+
+
+
 
 static int AddBot(void* actor);
-static void ResetWander(int i);
-static void ForgetBot(void* actor);
-static void LoseActor(int i, DWORD now);
-static bool IsDriven(void* actor);
-static bool IsPending(void* actor);
-static void QueuePending(void* actor, DWORD at);
-static bool g_halftime;
-static bool g_roundBreak;
+bool g_halftime;
+bool g_roundBreak;
 static bool g_breakIn;
-static bool g_resultIn;
+bool g_resultIn;
 static DWORD g_roundBreakEnd;
-static bool OutOfPlay() { return g_halftime || g_roundBreak || g_breakIn; }
-static bool g_puppets;
-static bool HostUp(const RosterBot& b, DWORD now);
-static void DressBot(RosterBot& b);
+bool OutOfPlay() { return g_halftime || g_roundBreak || g_breakIn; }
+bool g_puppets;
 
-// Keeps one actor alive for every bot in the roster. In the waiting area the actors only stand idle,
-// once the match runs every actor is placed at its spawn and driven.
-static void UpdateRosterBots(void* local, bool idle)
-{
-    static DWORD last;
-    DWORD now = GetTickCount();
-    if (now - last < 500) return;
-    last = now;
 
-    uint32_t localLo = 0, localHi = 0;
-    api->ReadMemory((char*)local + OFF_ACTOR_ID_LO, &localLo, 4);
-    api->ReadMemory((char*)local + OFF_ACTOR_ID_HI, &localHi, 4);
-    if (!RosterTeam(localLo, localHi & 0xFFFF)) return;
-
-    for (int i = 0; i < MAX_ROSTER; i++)
-    {
-        RosterBot& b = g_roster[i];
-        if (!b.used) continue;
-        if (!RosterTeam(b.lo, 0)) { ForgetBot(b.actor); b.used = false; continue; }
-        void* found = FindActorById(b.lo, 0);
-        if (found)
-        {
-            b.actor = found;
-            DressBot(b);
-            if (idle)
-            {
-                // Back from a match or moved to the other team: stand in that team's waiting room
-                uint32_t key = TeamKeyOf(found);
-                if (key != 0xFF && key != b.standbyKey && PlaceAtStandby(found, key))
-                {
-                    b.standbyKey = key;
-                    b.team = (uint8_t)key;
-                    ResetWander(i);
-                }
-            }
-            else b.standbyKey = 0xFF;
-            if (!idle && !OutOfPlay() && !IsDriven(found) && !IsPending(found))
-            {
-                BOT_LOG("bot %u idle actor %p joins the match", b.lo, found);
-                QueuePending(found, now);
-            }
-            continue;
-        }
-        if (b.actor) LoseActor(i, now);
-        if (g_halftime || g_roundBreak || !b.team || b.tries >= 5 || (int)(now - b.nextTry) < 0) continue;
-        // Puppets only appear while the master's bot is up
-        if (!idle && g_puppets && !HostUp(b, now)) continue;
-        b.tries++;
-        b.nextTry = now + 1000;
-
-        g_avoidSpawn = !idle && b.hasLast ? b.lastSpawn : 0;
-        // The server gives female bots odd ids
-        bool female = ((b.lo - BOT_ID_BASE) & 1) != 0;
-        void* actor = SpawnBot(local, b.team, idle, female);
-        g_avoidSpawn = 0;
-        if (!actor) continue;
-        bool taken = false;
-        for (int j = 0; j < MAX_ROSTER; j++) if (&g_roster[j] != &b && g_roster[j].actor == actor) taken = true;
-        if (taken) { BOT_LOG("actor %p already belongs to another bot", actor); continue; }
-        b.actor = actor;
-        if (idle) b.standbyKey = b.team;
-        __try
-        {
-            *(uint32_t*)((char*)actor + OFF_ACTOR_ID_LO) = b.lo;
-            *(uint32_t*)((char*)actor + OFF_ACTOR_ID_HI) = localHi & 0xFFFF0000;
-        }
-        __except (EXCEPTION_EXECUTE_HANDLER) { BOT_LOG("could not set bot ids"); }
-        SetActorName(actor, b.name);
-        DressBot(b);
-        BOT_LOG("bot %u '%s' actor %p team %u%s", b.lo, b.name, actor, b.team, idle ? " in the waiting room" : "");
-    }
-}
-
-static const int MAX_BOTS = 16;
-static void* g_bots[MAX_BOTS];
-static DWORD g_nextAttack[MAX_BOTS];
+void* g_bots[MAX_BOTS];
+DWORD g_nextAttack[MAX_BOTS];
+// Last good position and fall time, to break falling loops
+static float g_lastGood[MAX_BOTS][3];
+static DWORD g_fellAt[MAX_BOTS];
 static bool  g_chaseMe;
 
-static BotNavState g_botNav[MAX_BOTS];
+BotNavState g_botNav[MAX_BOTS];
 static const NavMesh* g_navMesh;
 
-static bool NearPoint(void* actor, const float* p)
-{
-    float q[3];
-    if (!actor || !GetPos(actor, q)) return false;
-    float dx = q[0] - p[0], dz = q[2] - p[2];
-    return dx * dx + dz * dz < POINT_CLEAR * POINT_CLEAR && fabsf(q[1] - p[1]) < 150.0f;
-}
 
-// Actors and recently handed out points around a position, not counting the asking actor
-static int CrowdAt(const float* p, void* self)
-{
-    int n = 0;
-    void* local = api->LocalActor();
-    if (local != self && NearPoint(local, p)) n += CROWD_ACTOR;
-    for (int i = 0; i < MAX_ROSTER; i++)
-        if (g_roster[i].used && g_roster[i].actor != self && NearPoint(g_roster[i].actor, p)) n += CROWD_ACTOR;
-    for (int i = 0; i < MAX_BOTS; i++)
-    {
-        void* b = g_bots[i];
-        bool roster = false;
-        for (int j = 0; j < MAX_ROSTER && !roster; j++) roster = g_roster[j].used && g_roster[j].actor == b;
-        if (b && b != self && !roster && NearPoint(b, p)) n += CROWD_ACTOR;
-    }
-    DWORD now = GetTickCount();
-    for (int i = 0; i < 16; i++)
-    {
-        if (!g_claims[i].at || now - g_claims[i].at > 3000) continue;
-        if (self && g_claims[i].owner == self) continue;
-        float dx = g_claims[i].pos[0] - p[0], dz = g_claims[i].pos[2] - p[2];
-        if (dx * dx + dz * dz < POINT_CLEAR * POINT_CLEAR && fabsf(g_claims[i].pos[1] - p[1]) < 150.0f) n++;
-    }
-    return n;
-}
-
-// Input ids the actor's key bindings send to SetInput
-static const int INPUT_STOP = 0;
-static const int INPUT_MOVE = 2;
-static const int INPUT_ATTACK1_HOLD = 4;    // left button held, every frame
-static const int INPUT_ATTACK1_DOWN = 5;
-static const int INPUT_ATTACK1_END  = 6;    // left button released
-static const int INPUT_MELEE_WEAK   = 7;    // left button tapped
-static const int INPUT_ATTACK1_LONG = 8;    // left button held past 200 ms
-static const int INPUT_ATTACK2_HOLD = 9;
-static const int INPUT_ATTACK2_DOWN = 10;
-static const int INPUT_ATTACK2_END  = 11;
-static const int INPUT_ATTACK2_TAP  = 12;   // right button released within 200 ms
-static const int INPUT_JUMP = 0xF;
-static const int INPUT_SIT        = 0x12;
-static const int INPUT_SIT_END    = 0x13;
-static const int INPUT_SKILL      = 0x14;
-static const int INPUT_DODGE_LEFT  = 0x1B;  // sidesteps relative to where the actor faces
-static const int INPUT_DODGE_RIGHT = 0x1C;
-static const int INPUT_FASTRUN     = 0x2A;  // W tapped twice
-static const int INPUT_FASTRUN_END = 0x2B;
-static const int INPUT_SKILL_END  = 0x15;
-static const int INPUT_RELOAD     = 0x1E;
-static const int INPUT_SLOT1      = 0x20;   // 0x20..0x22 switch to weapon slot 1..3
 static const float ATTACK_RANGE = 180.0f;
 static const float ATTACK_HEIGHT = 200.0f;
 static const float BREAK_RUSH_RANGE = 700.0f;   // target this close: break objects in the way faster
@@ -694,10 +182,8 @@ static const int HEAVY_CHANCE = 80;
 static const int RIGHT_CHANCE = 40;
 
 // Swings that take several ticks of button input
-enum { SWING_NONE, SWING_HEAVY, SWING_RIGHT, SWING_FIRE };
 // Fire: left button held for hold ms while aiming at target, released before 200 ms it is a tap
-struct Swing { int kind; DWORD start; int step; DWORD cooldown, hold; void* target; float dir[3]; };
-static Swing g_swing[MAX_BOTS];
+Swing g_swing[MAX_BOTS];
 
 // Melee moves: a press or a short string of presses for one attack, with an optional follow-up once it ends
 enum { MV_NONE, MV_TAP, MV_MASH, MV_HEAVY, MV_RTAP, MV_RHOLD, MV_SPIN, MV_JUMP, MV_GLUE };
@@ -730,7 +216,7 @@ struct Move
     DWORD hurtAt, hurtDodged, hurtReacted;
     bool hurtMelee;
     float hurtFrom[3], hurtDist;
-    DWORD dodgeAt, gunReactAt;
+    DWORD dodgeAt, gunReactAt, preAt;
     void* atkActor;
     int atkState;
     int jd, jdCmd;
@@ -765,35 +251,18 @@ static bool SpawnEscaping(int i, DWORD now) { return g_spawnRun[i].until && (int
 // Dead bots wait for the respawn delay, then a fresh actor takes their place at a spawn point.
 // Held bots are out of play during half time or a round reset and respawn when play resumes.
 // Eliminated bots stay dead until the next round.
-enum { LIFE_ALIVE, LIFE_DEAD, LIFE_HELD, LIFE_ELIMINATED };
-struct Life { int step; DWORD at; };
-static Life g_life[MAX_BOTS];
+Life g_life[MAX_BOTS];
 
 // Checks for bots out of HP but stuck in the air, or standing on someone
-struct Unstick { DWORD checkAt, stackSince, deadSince, deadAt; float lastY; DWORD offUntil, jumpAt; float offDir[3]; int offTries; };
-static Unstick g_unstick[MAX_BOTS];
+Unstick g_unstick[MAX_BOTS];
 
 // Walks between nearby spots while fighting is over
-struct Roam { bool going; Vec3 goal; DWORD until; };
-static Roam g_roam[MAX_BOTS];
+Roam g_roam[MAX_BOTS];
 
-// Bots shown for the room master's game: buttons held there until released, walking state,
-// and button presses from the master's game played back one per frame
-static const int PUPPET_QUEUE = 8;
-struct Puppet
-{
-    bool hold1, hold2, walking;
-    float holdDir[3];
-    DWORD holdAt, attackUntil, retryAt, slotAt, tickAt, farSince, runAt;
-    int slotTries;
-    uint8_t qCmd[PUPPET_QUEUE];
-    float qDir[PUPPET_QUEUE][3];
-    int qHead, qCount;
-};
-static Puppet g_puppet[MAX_BOTS];
+Puppet g_puppet[MAX_BOTS];
 // Movement input the master's game last gave each bot
-static float g_sentMove[MAX_BOTS][2];
-static DWORD g_sentMoveAt[MAX_BOTS];
+float g_sentMove[MAX_BOTS][2];
+DWORD g_sentMoveAt[MAX_BOTS];
 
 static const uint32_t PLASMA_SWORDS[] = { 2000000, 2000001, 2000512, 2000513, 2000510, 2000504, 2000007, 2000615, 2000503 };
 static const uint32_t COUNTER_SWORDS[] = { 2000002, 2000009, 2000506, 2000012 };
@@ -816,7 +285,7 @@ static uint32_t HeldItem(void* actor)
 }
 
 // Held weapon slot, -1 when none is held
-static int HeldSlot(void* actor)
+int HeldSlot(void* actor)
 {
     void* c = WeaponContainer(actor);
     uint32_t slot = 0xFFFFFFFF;
@@ -835,95 +304,6 @@ static const uint32_t SBL2_MAGIC = 0x324C4253;
 static const int SBL2_ENTRY = 32;
 static const uint32_t SBL3_MAGIC = 0x334C4253;
 static const int SBL3_ENTRY = 60;
-struct BotKit { uint32_t lo, weapons[3], skill; uint8_t type[3], style[3]; uint32_t costumes[7]; };
-static BotKit g_kits[MAX_ROSTER];
-static int g_kitCount;
-
-static const BotKit* KitOf(uint32_t lo)
-{
-    for (int i = 0; i < g_kitCount; i++) if (g_kits[i].lo == lo) return &g_kits[i];
-    return 0;
-}
-
-static const uintptr_t ADDR_ITEM_NEW = 0xB5989A;
-static const uintptr_t ADDR_ITEM_CTOR = 0x884AF0;
-static const uintptr_t ADDR_ITEM_PTR_ASSIGN = 0x45B8E0;
-static const uintptr_t ADDR_ITEMINFO_MGR = 0x10E1944;
-static const uintptr_t ADDR_ITEMINFO_GET = 0xBE02F0;
-static const uintptr_t ADDR_SET_COSTUME = 0x8E95B0;
-static const uintptr_t ADDR_BUILD_COSTUMES = 0x8ADF60;
-static const int OFF_ACTOR_COSTUMES = 0x248;
-
-// Builds a costume item the way the client does for another player's avatar
-static void* MakeCostume(uint32_t itemNo)
-{
-    void* mgr = *(void**)ADDR_ITEMINFO_MGR;
-    if (!mgr || !((void* (__fastcall*)(void*, void*, int))ADDR_ITEMINFO_GET)(mgr, 0, (int)itemNo)) return 0;
-    void* mem = ((void* (__cdecl*)(size_t))ADDR_ITEM_NEW)(0x90);
-    if (!mem) return 0;
-    char* item = (char*)((void* (__fastcall*)(void*))ADDR_ITEM_CTOR)(mem);
-    void* keepAlive = 0;
-    ((void (__fastcall*)(void*, void*, void*))ADDR_ITEM_PTR_ASSIGN)(&keepAlive, 0, item);
-    *(uint32_t*)(item + 0x10) = itemNo;
-    *(uint32_t*)(item + 0x18) = 0;
-    *(uint32_t*)(item + 0x08) = 0;
-    *(uint32_t*)(item + 0x0C) = 0;
-    return item;
-}
-
-// Whether a worn part differs from the kit. An empty slot is a part the client dropped for the other gender
-static bool WearsOther(void* actor, const uint32_t* costumes)
-{
-    __try
-    {
-        char* parts = *(char**)((char*)actor + OFF_ACTOR_COSTUMES);
-        if (!parts) return false;
-        for (int s = 0; s < 7; s++)
-        {
-            if (!costumes[s]) continue;
-            char* part = *(char**)(parts + 8 + s * 4);
-            if (part && *(uint32_t*)(part + 0x10) != costumes[s]) return true;
-        }
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) {}
-    return false;
-}
-
-// Puts the server's costumes on a bot. Empty slots keep what the client gave the actor, and a part made
-// for the other gender is dropped by the client. A respawn or a reused actor that went back to other
-// clothes gets dressed again
-static void DressBot(RosterBot& b)
-{
-    const BotKit* k = KitOf(b.lo);
-    if (!b.actor || !k) return;
-    bool any = false;
-    for (int s = 0; s < 7; s++) if (k->costumes[s]) any = true;
-    if (!any) return;
-    bool same = b.dressedOn == b.actor && !memcmp(b.dressed, k->costumes, sizeof(b.dressed));
-    bool redress = same && WearsOther(b.actor, k->costumes);
-    if (same && !redress) return;
-    b.dressedOn = b.actor;
-    memcpy(b.dressed, k->costumes, sizeof(b.dressed));
-
-    int set = 0, missing = 0;
-    __try
-    {
-        void* parts = *(void**)((char*)b.actor + OFF_ACTOR_COSTUMES);
-        if (!parts) { BOT_LOG("bot %u has no costume parts", b.lo); return; }
-        for (int s = 0; s < 7; s++)
-        {
-            if (!k->costumes[s]) continue;
-            void* item = MakeCostume(k->costumes[s]);
-            if (!item) { missing++; continue; }
-            ((void (__cdecl*)(void*, int, void*, int))ADDR_SET_COSTUME)(b.actor, s, item, 1);
-            set++;
-        }
-        if (set) ((void (__fastcall*)(void*))ADDR_BUILD_COSTUMES)(parts);
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) { BOT_LOG("dressing bot %u failed", b.lo); return; }
-    BOT_LOG("bot %u %sdressed in %d costumes%s", b.lo, redress ? "re" : "", set, missing ? ", some items are unknown to the client" : "");
-}
-
 enum { WC_NONE, WC_MELEE, WC_AUTO, WC_SEMI, WC_CHARGE, WC_LAUNCHER, WC_INSTALL };
 enum { INSTALL_NONE, INSTALL_SENTRY, INSTALL_FORCE, INSTALL_NELL };
 // hold: fired by keeping the trigger held. bomb: thrown bombs. snipe: keeps its distance. flex: fights at
@@ -1017,31 +397,12 @@ struct GgBot
 static GgBot g_gg[MAX_BOTS];
 static bool g_ggOn;
 
-// Gun handling: weapon switches, sight of the target, shots since the last reload, skill timing
-// keep is the share of the gun's range the bot closes in to before it stops, rolled per sighting.
-// reloadAt spaces reload presses; ammoSeen, ammoSet and dry hold per slot bits for this life: magazine
-// logged, magazine filled because it was never set, and out of rounds with none left to load.
-// lobAt is when a jump shot leaves the gun.
-struct Gun
-{
-    int pendingSlot;
-    DWORD switchAt, seenAt, sightAt, lastShot, skillAt, skillEnd, aimSentAt, reloadAt;
-    void* sightOf;
-    bool sight, open;
-    int cycles;
-    float err[3], keep;
-    uint8_t ammoSeen, ammoSet, dry;
-    DWORD lobAt, errAt;
-    // Going for the head this shot, when it started, when damage it dealt last landed, and no new try before headAfter
-    bool headTry;
-    DWORD headAt, landedAt, headAfter;
-};
 // What a bot used since the last report: lowest SP, SP used, moves held back for want of SP,
 // reloads, and guns or bombs run dry
 struct Usage { float spLow, spUsed; int spShort, reloads, dryOut; DWORD at; };
 static Usage g_usage[MAX_BOTS];
 static int g_usageNotes;
-static Gun g_gun[MAX_BOTS];
+Gun g_gun[MAX_BOTS];
 
 // Placing installs: walks to the spot for a sentry gun, or drops one where it stands in a busy fight, in a
 // crowd, in a doorway or at the top of stairs. Switches to the weapon, places it facing the way picked,
@@ -1057,33 +418,14 @@ static Placer g_place[MAX_BOTS];
 // What each bot knows of its enemies: the one it watches, where and when it last saw it, which way it went
 // and who hit it last. Also what it heard: the enemy that attacked close by, where to go see a noise or
 // a fight, when it may fight an enemy it just spotted, and its looking around.
-struct Sense
-{
-    float pos[3], vel[2], sample[3];
-    DWORD seenAt, checkAt, sampleAt, hitAt;
-    uint32_t hitLo;
-    bool visible;
-    float noise[3], heatPos[3], heat;
-    DWORD alertAt, noiseAt, reactAt, battleAt;
-    uint32_t alertLo;
-    bool noiseGoal;
-    float lookBase, lookYaw, lookSide;
-    DWORD lookAt, lookEnd, lookTick, lookNext;
-};
-static Sense g_sense[MAX_BOTS];
+Sense g_sense[MAX_BOTS];
 // Where each bot goes while no enemy is in sight
 static BrainState g_brain[MAX_BOTS];
 // How the last walk went, for the goal it was walking to
 struct Walked { Vec3 goal; bool atGoal, unreachable, set; };
 static Walked g_walked[MAX_BOTS];
 // Teamplay timings, the enemy a teammate called for help against and who the bot follows
-struct Team
-{
-    DWORD helpRollAt, helpUntil, escapeRollAt, rushRollAt, mindRollAt, mindUntil, followRollAt, followUntil, foeUntil;
-    uint32_t foeLo;
-    void* lead;
-};
-static Team g_team[MAX_BOTS];
+Team g_team[MAX_BOTS];
 
 // Where each bot looks, eased toward what it aims at so shots trail a moving target a little.
 // The game points a bot's gun along it; once it goes stale the bot looks the way it walks.
@@ -1091,7 +433,7 @@ static const DWORD AIM_HOLD_MS = 300;
 struct Aim { float yaw, pitch, dist; DWORD at; float walk[3]; bool hasWalk; };
 static Aim g_aim[MAX_BOTS];
 
-static void TrackAim(int i, const float* eye, const float* want, DWORD now, bool snap)
+void TrackAim(int i, const float* eye, const float* want, DWORD now, bool snap)
 {
     Aim& a = g_aim[i];
     float dx = want[0] - eye[0], dy = want[1] - eye[1], dz = want[2] - eye[2];
@@ -1120,7 +462,7 @@ static void TrackAim(int i, const float* eye, const float* want, DWORD now, bool
 }
 
 // The way the bot looks, false once the aim went stale
-static bool AimDir(int i, DWORD now, float* d)
+bool AimDir(int i, DWORD now, float* d)
 {
     const Aim& a = g_aim[i];
     if (!a.at || now - a.at > AIM_HOLD_MS) return false;
@@ -1164,7 +506,7 @@ static void StartLook(int i, const float* dir, DWORD now, DWORD ms)
     s.lookEnd = now + ms;
 }
 
-static RosterBot* RosterOf(void* actor);
+RosterBot* RosterOf(void* actor);
 
 static void SetupKit(int i, void* bot)
 {
@@ -1242,173 +584,39 @@ static int AddBot(void* actor)
     return -1;
 }
 
-static void ForgetBot(void* actor)
-{
-    if (!actor) return;
-    for (int i = 0; i < MAX_BOTS; i++) if (g_bots[i] == actor) g_bots[i] = 0;
-}
 
-static bool IsDriven(void* actor)
-{
-    for (int i = 0; i < MAX_BOTS; i++) if (actor && g_bots[i] == actor) return true;
-    return false;
-}
-
-static bool IsPending(void* actor)
-{
-    for (int i = 0; i < MAX_PENDING; i++) if (actor && g_pending[i].actor == actor) return true;
-    return false;
-}
-
-static void QueuePending(void* actor, DWORD at)
-{
-    for (int i = 0; i < MAX_PENDING; i++)
-        if (!g_pending[i].actor) { g_pending[i].actor = actor; g_pending[i].at = at; return; }
-}
-
-static const char* RosterName(void* actor)
-{
-    for (int i = 0; i < MAX_ROSTER; i++) if (g_roster[i].used && g_roster[i].actor == actor) return g_roster[i].name;
-    return "";
-}
-
-static bool IsOwnedActor(void* actor)
-{
-    for (int i = 0; i < MAX_BOTS; i++) if (g_bots[i] == actor) return true;
-    for (int i = 0; i < MAX_ROSTER; i++) if (g_roster[i].used && g_roster[i].actor == actor) return true;
-    for (int i = 0; i < MAX_PENDING; i++) if (g_pending[i].actor == actor) return true;
-    return false;
-}
-
-static int BotIndex(void* actor)
+int BotIndex(void* actor)
 {
     for (int i = 0; i < MAX_BOTS; i++) if (actor && g_bots[i] == actor) return i;
     return -1;
 }
 
-static RosterBot* RosterOf(void* actor)
+RosterBot* RosterOf(void* actor)
 {
     for (int i = 0; i < MAX_ROSTER; i++) if (actor && g_roster[i].used && g_roster[i].actor == actor) return &g_roster[i];
     return 0;
 }
 
-static RosterBot* RosterByLo(uint32_t lo)
+RosterBot* RosterByLo(uint32_t lo)
 {
     for (int i = 0; i < MAX_ROSTER; i++) if (g_roster[i].used && g_roster[i].lo == lo) return &g_roster[i];
     return 0;
 }
 
-// Bot sync: the room master's game runs the bots and sends their state over the players' P2P
-// event packet, every other game shows its bots as puppets of the master's.
-static const uintptr_t ADDR_ROOM_CLIENT     = 0x010E15D0;
-static const uintptr_t ADDR_RMI_CONTEXT     = 0xB14040;
-static const uintptr_t ADDR_P2P_EVENT_SEND  = 0xAFA6C0;
+// Stable role from server id (same on all clients): attack, defend or support
+enum { ROLE_ATTACK, ROLE_DEFEND, ROLE_SUPPORT, ROLE_COUNT };
+static int RoleOf(int i)
+{
+    RosterBot* rb = g_bots[i] ? RosterOf(g_bots[i]) : 0;
+    return rb ? (int)((rb->lo / 2) % ROLE_COUNT) : ROLE_ATTACK;
+}
+
 static const uintptr_t ADDR_P2P_EVENT_RECV  = 0xAFE210;
 static const uintptr_t ADDR_CHANGE_MASTER   = 0xACB400;
 static const uintptr_t ADDR_APPLY_DAMAGE    = 0x455330;
-static const uintptr_t ADDR_ATTACK_INFO_VT  = 0xF113B4;
-static const uintptr_t ADDR_ATTACK_INFO_NEW = 0x46F960;
-static const uintptr_t ADDR_OPERATOR_NEW    = 0xEFB894;
-static const int ATTACK_INFO_SIZE = 0x70;
-static const uint8_t SYNC_MAGIC = 0xF0;     // never a first opcode of the game's own event packets
-enum { SYNC_STATE = 1, SYNC_EVENT = 2, SYNC_HIT = 4, SYNC_WANDER = 8 };
-static const uint8_t HOST_WALKING = 1;
-static const DWORD HOST_STALE_MS = 3000;
-
-#pragma pack(push, 1)
-struct SyncHeader { uint8_t magic, type; uint32_t sender; };
-struct SyncBot { uint32_t lo; float pos[3]; int16_t vel[2]; int8_t move[2]; int8_t action; uint8_t life, gen, flags; int16_t hp; uint8_t slot; };
-struct SyncEvent { SyncHeader h; uint32_t lo; uint8_t gen, cmd; float dir[3]; };
-// The attack info's contents after its vtable and reference count
-struct SyncHit { SyncHeader h; uint32_t lo; uint8_t gen; uint8_t info[ATTACK_INFO_SIZE - 8]; };
-// A waiting room walk, hop or stop and where the bot was when it happened
-struct SyncWander { SyncHeader h; uint32_t lo; uint8_t cmd; float dir[3]; float pos[3]; };
-#pragma pack(pop)
-
-static uint32_t g_masterLo;
-static DWORD g_hostSeenAt;
-static bool g_syncHost;
 static void* g_local;
-static uint32_t g_txStates, g_txEvents, g_txHits, g_rxStates, g_rxEvents, g_rxHits, g_hitsTaken, g_rxDropped, g_teleports;
-static uint32_t g_txWander, g_rxWander;
-static bool g_inLobby;
+bool g_inLobby;
 
-static uint32_t LocalLo() { return (uint32_t)api->LocalPlayerId(); }
-
-// Until a master is known every game runs its own bots
-static bool IsBotHost() { return g_masterLo == 0 || g_masterLo == LocalLo(); }
-
-static bool HostFresh(const RosterBot& b, DWORD now) { return b.host.at && now - b.host.at < HOST_STALE_MS; }
-static bool HostAlive(const HostBot& h)
-{
-    return h.life == LIFE_ALIVE && h.action != STATE_DEATH && h.action != STATE_GHOST && h.action != STATE_DESTRUCTION;
-}
-static bool HostUp(const RosterBot& b, DWORD now) { return HostFresh(b, now) && HostAlive(b.host); }
-
-static void SyncHead(SyncHeader& h, uint8_t type) { h.magic = SYNC_MAGIC; h.type = type; h.sender = LocalLo(); }
-
-// Sends to the room's P2P group as an event packet of its own, never compressed
-static bool SendSync(const void* buf, int len, bool reliable)
-{
-    typedef void (__fastcall* ContextFn)(void* self, void* edx, int priority, int reliability, int routed, int encrypt);
-    typedef char (__fastcall* SendFn)(void* proxy, void* edx, int hostId, void* ctx, bool* compressed, void* data);
-    static uint8_t ctx[2][0x50];
-    static bool ready;
-    __try
-    {
-        if (!ready)
-        {
-            ((ContextFn)ADDR_RMI_CONTEXT)(ctx[0], 0, 2, 1, 0, 0);
-            ((ContextFn)ADDR_RMI_CONTEXT)(ctx[1], 0, 3, 0, 0, 0);
-            ready = true;
-        }
-        char* room = (char*)ADDR_ROOM_CLIENT;
-        void* proxy = room + 0x30;
-        int group = *(int*)(room + 0x58);
-        void** vt = *(void***)proxy;
-        if (!group || !vt || vt[0x40 / 4] != (void*)ADDR_P2P_EVENT_SEND) return false;
-        uint32_t data[5] = { 0, 0, (uint32_t)(uintptr_t)buf, (uint32_t)len, (uint32_t)len };
-        bool compressed = false;
-        return ((SendFn)ADDR_P2P_EVENT_SEND)(proxy, 0, group, ctx[reliable ? 0 : 1], &compressed, data) != 0;
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
-}
-
-// On the master's game: movement is sent with the bot's state, button presses right away
-static void NoteInput(void* actor, int cmd, const float* dir)
-{
-    int i = BotIndex(actor);
-    if (i < 0) return;
-    if (cmd == INPUT_MOVE)
-    {
-        g_sentMove[i][0] = dir ? dir[0] : 0.0f;
-        g_sentMove[i][1] = dir ? dir[2] : 0.0f;
-        g_sentMoveAt[i] = GetTickCount();
-        return;
-    }
-    if (cmd == INPUT_STOP) { g_sentMoveAt[i] = 0; return; }
-    // Fast running is sent with the bot's state
-    if (cmd == INPUT_ATTACK2_HOLD || cmd == INPUT_FASTRUN || cmd == INPUT_FASTRUN_END) return;
-    // While firing, the aim is sent now and then so the other games shoot where the bot looks
-    if (cmd == INPUT_ATTACK1_HOLD)
-    {
-        if (g_swing[i].kind != SWING_FIRE || GetTickCount() - g_gun[i].aimSentAt < 150) return;
-        g_gun[i].aimSentAt = GetTickCount();
-    }
-    RosterBot* rb = RosterOf(actor);
-    if (!rb) return;
-    // Attack buttons carry where the bot looks, height included
-    float aim[3];
-    const float* d = dir;
-    if (cmd >= INPUT_ATTACK1_HOLD && cmd <= INPUT_ATTACK2_TAP && AimDir(i, GetTickCount(), aim)) d = aim;
-    SyncEvent m;
-    SyncHead(m.h, SYNC_EVENT);
-    m.lo = rb->lo;
-    m.gen = rb->gen;
-    m.cmd = (uint8_t)cmd;
-    for (int k = 0; k < 3; k++) m.dir[k] = d ? d[k] : 0.0f;
-    if (SendSync(&m, sizeof(m), true)) g_txEvents++;
-}
 
 static void NavLog(const char* text) { BOT_LOG("%s", text); }
 
@@ -1461,7 +669,7 @@ static int __fastcall HookLoadScene(void* self, void* edx, const char* path, voi
 }
 
 // The game turns the actor along the input direction, so it only gets the flat part; guns aim where the bot looks
-static bool SendInput(void* actor, int cmd, float* dir)
+bool SendInput(void* actor, int cmd, float* dir)
 {
     int i = BotIndex(actor);
     if (i >= 0 && cmd == INPUT_MOVE && dir) NoteWalk(i, dir);
@@ -1481,14 +689,14 @@ static bool SendInput(void* actor, int cmd, float* dir)
 }
 
 // Drops any movement input so the actor settles into its standing animation
-static void StandStill(void* actor)
+void StandStill(void* actor)
 {
     float zero[3] = { 0, 0, 0 };
     SendInput(actor, INPUT_STOP, zero);
 }
 
 // Turns the actor to a horizontal direction, weapon input swings the way it faces
-static void FaceDir(void* actor, const float* d)
+void FaceDir(void* actor, const float* d)
 {
     int i = BotIndex(actor);
     if (i >= 0) NoteWalk(i, d);
@@ -1496,7 +704,6 @@ static void FaceDir(void* actor, const float* d)
     __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
 
-static const float EYE_HEIGHT = 120.0f;
 static const float CHEST_HEIGHT = 100.0f;
 static const float HEAD_HEIGHT = 160.0f;
 static const DWORD HEAD_RETRY_MS = 3000;    // a missed head shot waits this long or up to twice it to try again
@@ -1510,7 +717,7 @@ static bool DirTo(const float* from, const Vec3& to, float* d)
     return true;
 }
 
-static bool Due(DWORD now, DWORD t) { return (int)(now - t) >= 0; }
+bool Due(DWORD now, DWORD t) { return (int)(now - t) >= 0; }
 static bool Chance(float p) { return p > 0.0f && (float)(Rand() % 10000) < p * 10000.0f; }
 
 // Heavy: press, hold past 200 ms, release. Right: press and release quickly. Fire: press, hold, release,
@@ -1584,7 +791,7 @@ static void StartAttack(int i, void* bot, const float* d, bool rush, DWORD coold
 }
 
 // Releases any held button and stands still
-static void EndSwing(int i, void* bot)
+void EndSwing(int i, void* bot)
 {
     float zero[3] = { 0, 0, 0 };
     Puppet& pp = g_puppet[i];
@@ -1601,14 +808,14 @@ static void EndSwing(int i, void* bot)
     SendInput(bot, INPUT_STOP, zero);
 }
 
-static bool RespawnFresh(int i, void* bot, DWORD now);
+bool RespawnFresh(int i, void* bot, DWORD now);
 
 static const float MELEE_SWITCH_RANGE = 350.0f;
 static const float GUN_HEIGHT = 600.0f;
 static const DWORD SWITCH_MS = 800;
 
 // Selects the weapon slot right away, without the switch animation
-static void SelectSlot(void* bot, int slot)
+void SelectSlot(void* bot, int slot)
 {
     void* c = WeaponContainer(bot);
     if (!c) return;
@@ -1897,7 +1104,7 @@ static bool IsBomber(uint32_t item)
 // Going all in it aims tighter.
 static void RollError(Gun& g, float dist, float range, bool rage)
 {
-    float k = range >= 2500.0f ? 0.014f : range >= 1600.0f ? 0.022f : 0.035f;
+    float k = range >= 2500.0f ? 0.011f : range >= 1600.0f ? 0.018f : 0.028f;
     int r = (int)((25.0f + k * dist) * (rage ? 0.65f : 1.0f));
     g.err[0] = (float)((int)(Rand() % (2 * r + 1)) - r);
     g.err[1] = (float)((int)(Rand() % (r + 1)) - r / 2);
@@ -2058,6 +1265,8 @@ static bool BotDown(int i, void* bot, DWORD now)
         l.at = now + g_respawnMs;
         float dp[3] = { 0, 0, 0 };
         GetPos(bot, dp);
+        // Every death teaches the spot (fight or fall)
+        if (dp[0] || dp[1] || dp[2]) NavNoteDanger({ dp[0], dp[1], dp[2] }, now);
         BOT_LOG("bot %p died (state %d) at (%.0f, %.0f, %.0f), respawn in %u ms", bot, st, dp[0], dp[1], dp[2], g_respawnMs);
         return true;
     }
@@ -2068,7 +1277,7 @@ static bool BotDown(int i, void* bot, DWORD now)
 }
 
 // Actors that are up and can be hit
-static bool CanBeHit(void* actor)
+bool CanBeHit(void* actor)
 {
     int st = ActionId(actor);
     return st >= 0 && st != STATE_DEATH && st != STATE_GHOST && st != STATE_DESTRUCTION && st != STATE_RESPAWN;
@@ -2077,7 +1286,7 @@ static bool CanBeHit(void* actor)
 struct Fighter { void* actor; float pos[3]; uint32_t key; bool up; };
 static const int MAX_REMOTE = 16;
 static const int MAX_FIGHTERS = MAX_BOTS + 1 + MAX_REMOTE;
-static void* g_target[MAX_BOTS];
+void* g_target[MAX_BOTS];
 static const float SEPARATION = 90.0f;
 static const float HUMAN_PULL = 0.6f;
 
@@ -2155,7 +1364,8 @@ static bool IsCaptain(void* actor)
 }
 
 // A captain seen alive and then down has died and is a captain no more
-static float ActorHp(void* actor);
+float ActorHp(void* actor);
+static float ActorFloat(void* actor, int off, float fail);
 static void WatchCaptains(const Fighter* f, int n)
 {
     if (!g_captainCount) return;
@@ -2189,6 +1399,65 @@ static int Backed(int i, const Fighter* f, int n, int j)
         if (dx * dx + dz * dz < FOCUS_RANGE * FOCUS_RANGE) count++;
     }
     return count;
+}
+
+// Team-shared last sighting per enemy (pos + velocity), expires quickly
+struct EnemyMemory { uint32_t lo; uint8_t team; bool valid; float pos[3]; float vel[2]; DWORD seenAt; };
+static const int MEMORY_SLOTS = 32;
+static EnemyMemory g_enemyMemory[MEMORY_SLOTS];
+static int g_memoryNext;
+
+static void RememberSighting(int i, const Fighter* f, int seen, const float* pos, const float* vel, DWORD now, bool ffa)
+{
+    if (ffa) return;   // no team to share it with
+    uint32_t lo = ActorLo(f[seen].actor);
+    if (!lo) return;
+    EnemyMemory* slot = 0;
+    for (int k = 0; k < MEMORY_SLOTS && !slot; k++)
+        if (g_enemyMemory[k].valid && g_enemyMemory[k].lo == lo && g_enemyMemory[k].team == (uint8_t)f[i].key)
+            slot = &g_enemyMemory[k];
+    if (!slot)
+    {
+        slot = &g_enemyMemory[g_memoryNext++ % MEMORY_SLOTS];
+        *slot = EnemyMemory();
+        slot->lo = lo;
+        slot->team = (uint8_t)f[i].key;
+        slot->valid = true;
+    }
+    memcpy(slot->pos, pos, 12);
+    slot->vel[0] = vel[0];
+    slot->vel[1] = vel[1];
+    slot->seenAt = now;
+}
+
+// Last fresh team sighting to act on; false in FFA
+static bool SharedGoal(int i, const Fighter* f, DWORD now, bool ffa, Vec3& goal)
+{
+    if (ffa) return false;
+    const EnemyMemory* best = 0;
+    float bestScore = 1e30f;
+    for (const EnemyMemory& m : g_enemyMemory)
+    {
+        if (!m.valid || m.team != (uint8_t)f[i].key || now - m.seenAt > 5000) continue;
+        float dx = m.pos[0] - f[i].pos[0], dz = m.pos[2] - f[i].pos[2];
+        float d = sqrtf(dx * dx + dz * dz);
+        if (d > 2500.0f || fabsf(m.pos[1] - f[i].pos[1]) > 800.0f) continue;
+        float score = d + (float)(now - m.seenAt) * 0.2f;
+        if (score < bestScore) { bestScore = score; best = &m; }
+    }
+    if (!best) return false;
+    static uint32_t lastLo[MAX_BOTS];
+    static DWORD lastAt[MAX_BOTS];
+    if (best->lo != lastLo[i] || now - lastAt[i] > 2000)
+    {
+        lastLo[i] = best->lo;
+        lastAt[i] = now;
+        BOT_LOG("bot %p follows the team sighting of %u at %.0f %.0f %.0f", f[i].actor, best->lo,
+                best->pos[0], best->pos[1], best->pos[2]);
+    }
+    const float lead = 0.4f;
+    goal = { best->pos[0] + best->vel[0] * lead, best->pos[1], best->pos[2] + best->vel[1] * lead };
+    return true;
 }
 
 // The enemy the bot sees: one close by, in its field of view, watched a moment ago, that just hit it or
@@ -2242,6 +1511,9 @@ static int Perceive(int i, const Fighter* f, int n, bool ffa, DWORD now)
         if (d + dy > SIGHT_RANGE) continue;
         float c = (d + dy) * (j >= MAX_BOTS ? HUMAN_PULL : 1.0f);
         if (j == cur) c *= 0.7f;
+        // Finish a wounded enemy first: the less HP it has, the cheaper it gets
+        float hp = ActorHp(f[j].actor), maxHp = ActorFloat(f[j].actor, 0x9C, 0.0f);
+        if (hp > 0.0f && maxHp > 0.0f && hp < maxHp) c *= 0.6f + 0.4f * (hp / maxHp);
         if (IsCaptain(f[j].actor)) c *= CAPTAIN_PULL;
         if (calm && j == foe) c *= FOCUS_PULL;
         else if (minded && Backed(i, f, n, j)) c *= FOCUS_PULL;
@@ -2298,7 +1570,7 @@ static int Perceive(int i, const Fighter* f, int n, bool ffa, DWORD now)
         // Caught unaware it turns first and fights a moment later, sooner when it was hit or heard the enemy
         float dx = p[0] - bp[0], dz = p[2] - bp[2];
         bool close = dx * dx + dz * dz < AWARE_RANGE * AWARE_RANGE * 4.0f;
-        s.reactAt = now + (hit || alerted ? 60 + Rand() % 100 : close ? 120 + Rand() % 130 : 200 + Rand() % 200);
+        s.reactAt = now + (hit || alerted ? 45 + Rand() % 75 : close ? 90 + Rand() % 100 : 150 + Rand() % 150);
     }
     s.noiseGoal = false;
     s.lookEnd = 0;
@@ -2315,6 +1587,7 @@ static int Perceive(int i, const Fighter* f, int n, bool ffa, DWORD now)
     s.seenAt = now;
     s.visible = true;
     g_target[i] = f[seen].actor;
+    RememberSighting(i, f, seen, p, s.vel, now, ffa);
     BrainContact(g_brain[i], now);
     return seen;
 }
@@ -2409,7 +1682,7 @@ static float RoomSpread()
     if (g_ggOn) return SPREAD_GG;
     uint32_t rule = ClientRoomRule();
     if (rule == S4_RULE_BATTLE_ROYAL) return SPREAD_FFA;
-    if (rule == S4_RULE_DEATHMATCH || rule == S4_RULE_CAPTAIN) return SPREAD_TEAM;
+    if (rule == S4_RULE_DEATHMATCH || rule == S4_RULE_CAPTAIN || rule == S4_RULE_TOUCHDOWN) return SPREAD_TEAM;
     return 0.0f;
 }
 
@@ -2441,6 +1714,103 @@ static bool BrainGoalFor(int i, const Fighter* f, int n, bool ffa, const NavMesh
         BOT_LOG("bot %p goes %s: %s", g_bots[i], BrainModeName(b.mode), b.why);
     }
     return ok;
+}
+
+// Touchdown: go for the ball, and once this bot holds it, run for the other team's net
+static bool TouchdownGoal(int i, const Fighter* f, DWORD now, Vec3& goal)
+{
+    if (ClientRoomRule() != S4_RULE_TOUCHDOWN || !f[i].actor) return false;
+    float bp[3];
+    uint64_t holder = 0;
+    if (!BallState(bp, &holder)) return false;
+    uint32_t lo = 0, hi = 0;
+    __try
+    {
+        lo = *(uint32_t*)((char*)f[i].actor + OFF_ACTOR_ID_LO);
+        hi = *(uint32_t*)((char*)f[i].actor + OFF_ACTOR_ID_HI);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { lo = hi = 0; }
+    // Compare low id only: unique, while the high word differs per client
+    bool holding = holder && (uint32_t)holder == lo;
+    static DWORD tdAt[MAX_BOTS];
+    if (now - tdAt[i] > 3000)
+    {
+        tdAt[i] = now;
+        Vec3 n1 = {}, n2 = {};
+        bool h1 = MapNavNet(1, n1), h2 = MapNavNet(2, n2);
+        BOT_LOG("TD bot %p team %u role %d me %u/%u ball %.0f %.0f %.0f holder %u | net1 %d(%.0f,%.0f) net2 %d(%.0f,%.0f)",
+                f[i].actor, f[i].key, RoleOf(i), lo, hi, bp[0], bp[1], bp[2], (uint32_t)holder,
+                h1, n1.x, n1.z, h2, n2.x, n2.z);
+    }
+    if (holding && f[i].key >= 1 && f[i].key <= 2)
+    {
+        Vec3 net;
+        if (MapNavNet(3 - f[i].key, net)) { goal = net; return true; }
+    }
+    // Roles spread bots out: 4 nearest take the ball, others guard or push up
+    float myd = (bp[0] - f[i].pos[0]) * (bp[0] - f[i].pos[0]) + (bp[2] - f[i].pos[2]) * (bp[2] - f[i].pos[2]);
+    int closer = 0;
+    for (int j = 0; j < MAX_BOTS; j++)
+    {
+        if (j == i || !g_bots[j] || !f[j].actor) continue;
+        float d = (bp[0] - f[j].pos[0]) * (bp[0] - f[j].pos[0]) + (bp[2] - f[j].pos[2]) * (bp[2] - f[j].pos[2]);
+        if (d < myd) closer++;
+    }
+    int role = RoleOf(i);
+    Vec3 own, enemy;
+    bool hasOwn = f[i].key >= 1 && f[i].key <= 2 && MapNavNet(f[i].key, own);
+    bool hasEnemy = f[i].key >= 1 && f[i].key <= 2 && MapNavNet(3 - f[i].key, enemy);
+
+    // Defenders hold the middle between the ball and their own net
+    if (role == ROLE_DEFEND && hasOwn)
+    {
+        goal = { (bp[0] + own.x) * 0.5f, bp[1], (bp[2] + own.z) * 0.5f };
+        return true;
+    }
+    // Support goes with the ball and escorts it forward
+    if (role == ROLE_SUPPORT)
+    {
+        if (closer < 6) { goal = { bp[0], bp[1], bp[2] }; return true; }
+        if (hasEnemy) { goal = { (bp[0] + enemy.x) * 0.5f, bp[1], (bp[2] + enemy.z) * 0.5f }; return true; }
+    }
+    // Attackers take the ball when they are among the nearest, else push up
+    if (role == ROLE_ATTACK && closer < 4) { goal = { bp[0], bp[1], bp[2] }; return true; }
+    if (hasEnemy) { goal = { (bp[0] + enemy.x) * 0.5f, bp[1], (bp[2] + enemy.z) * 0.5f }; return true; }
+    goal = { bp[0], bp[1], bp[2] };
+    return true;
+}
+
+// This bot's actor holds the Touchdown ball right now
+static bool TouchdownCarrying(void* actor)
+{
+    if (!actor) return false;
+    uint32_t lo = 0, hi = 0;
+    __try
+    {
+        lo = *(uint32_t*)((char*)actor + OFF_ACTOR_ID_LO);
+        hi = *(uint32_t*)((char*)actor + OFF_ACTOR_ID_HI);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    float bp[3];
+    uint64_t holder = 0;
+    if (!BallState(bp, &holder)) return false;
+    return holder && (uint32_t)holder == lo && (uint32_t)(holder >> 32) == hi;
+}
+
+// Fighter index holding the ball (-1 if free); compares low id only
+static int TouchdownHolder(const Fighter* f, int n, uint64_t holder)
+{
+    if (!holder) return -1;
+    const uint32_t lo = (uint32_t)holder;
+    for (int j = 0; j < n; j++)
+    {
+        if (!f[j].actor) continue;
+        uint32_t alo = 0;
+        __try { alo = *(uint32_t*)((char*)f[j].actor + OFF_ACTOR_ID_LO); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { continue; }
+        if (alo == lo) return j;
+    }
+    return -1;
 }
 
 // Where bots get held up by walls, a limited number of times per bot each round
@@ -2698,7 +2068,7 @@ static void HearBattle(int i, const float* bp, DWORD now)
     }
 }
 
-static void MoveActor(void* actor, const float* p)
+void MoveActor(void* actor, const float* p)
 {
     __try { ((void (__fastcall*)(void*, void*, float, float, float))0x457370)(actor, 0, p[0], p[1], p[2]); }
     __except (EXCEPTION_EXECUTE_HANDLER) {}
@@ -2710,7 +2080,7 @@ static const DWORD DEAD_STALL_MS = 300;
 static const float AIR_HEIGHT = 120.0f;
 
 // Actor HP, read through the actor's own getter
-static float ActorHp(void* actor)
+float ActorHp(void* actor)
 {
     __try { return (*(float (__fastcall***)(void*, void*))actor)[0x94 / 4](actor, 0); }
     __except (EXCEPTION_EXECUTE_HANDLER) { return 1.0f; }
@@ -3698,16 +3068,16 @@ static void SetupBrainMap(const NavMesh* mesh, DWORD now)
 // Running, cover, dodging and repositioning
 static const float SP_TOP = 110.0f;
 static const float RUN_START_SP = 1.0f;       // the game lets a run start with this much
-static const float RUN_WANT_SP = 30.0f;       // bots only start a run they can keep going a while
+static const float RUN_WANT_SP = 22.0f;       // bots only start a run they can keep going a while
 static const float CHASE_RUN_SP = 15.0f;      // closing in on someone to hit a short run is worth it
-static const float CHASE_RUN_ROOM = 380.0f;
+static const float CHASE_RUN_ROOM = 220.0f;
 static const float RUN_DRAIN_SP = 10.0f;      // per second of fast running
 static const float DODGE_SP = 20.0f;
 static const float WALL_JUMP_SP = 20.0f;
 static const float STUN_BREAK_SP = 90.0f;
-static const float RUN_ROOM = 450.0f;         // straight clear way ahead a fast run needs to start
-static const float RUN_ROOM_KEEP = 220.0f;    // a run ends when less is left, before the bend
-static const float JUMP_RUN_ROOM = 650.0f;
+static const float RUN_ROOM = 260.0f;         // straight clear way ahead a fast run needs to start
+static const float RUN_ROOM_KEEP = 140.0f;    // a run ends when less is left, before the bend
+static const float JUMP_RUN_ROOM = 420.0f;
 static const float DODGE_RANGE = 260.0f;
 static const float COVER_RANGE = 900.0f;
 static const float BERSERK_RANGE = 900.0f;    // going all in only starts with the enemy this close
@@ -4534,6 +3904,19 @@ static bool Evade(int i, void* bot, const Fighter* f, int n, bool ffa, const Nav
     // may dodge while running off too.
     bool firing = g_swing[i].kind == SWING_FIRE;
     bool away = mv.plan == PLAN_FLEE || mv.plan == PLAN_RETREAT || mv.plan == PLAN_REGROUP || mv.plan == PLAN_COVER;
+    // Treat a visible enemy's started attack like a hit, to dodge before the shot lands
+    if ((ground || firing) && Due(now, mv.preAt))
+    {
+        mv.preAt = now + 400 + Rand() % 300;
+        int j = NearestEnemy(i, f, n, ffa, 1800.0f);
+        if (j >= 0 && AttackKind(f[j].actor, ActionId(f[j].actor)) == 2 &&
+            InSight(i, bp, f[j].pos, f[j].actor, now) && mv.hurtAt != now)
+        {
+            memcpy(mv.hurtFrom, f[j].pos, 12);
+            mv.hurtAt = now ? now : 1;
+            mv.hurtMelee = false;
+        }
+    }
     if (mv.hurtAt && !mv.hurtMelee && mv.hurtAt != mv.hurtReacted && now - mv.hurtAt < 500 &&
         Due(now, mv.gunReactAt) && (mv.plan == PLAN_NONE || away) && (ground || firing))
     {
@@ -5141,6 +4524,12 @@ static void WalkTo(int i, void* bot, const Fighter* f, int n, const NavMesh* mes
     w.set = true;
     w.atGoal = s.atGoal && (forGoal || gx * gx + gz * gz < 250.0f * 250.0f);
     w.unreachable = forGoal && (nav.path.empty() || !nav.complete);
+    // Goal on a broken destructible (fell bridge): report unreachable, pick another goal
+    if (mesh && nav.goalNode >= 0 && mesh->Down(nav.goalNode))
+    {
+        w.unreachable = true;
+        return;
+    }
     // In the air off a jump pad: only steers toward the landing
     if (s.flying)
     {
@@ -5787,6 +5176,9 @@ static void SpawnCrowd(int i, void* bot, const Fighter* f, int n, DWORD now)
     g_sense[i].noiseGoal = false;
 }
 
+// Outside __try functions: MSVC forbids object unwinding next to SEH
+static void ResetBotNav(int i) { g_botNav[i] = BotNavState(); }
+
 // Walks every bot along the navmesh toward its nearest enemy and swings once in range
 static void DriveBots(void* local)
 {
@@ -5833,6 +5225,27 @@ static void DriveBots(void* local)
         if (!bot) continue;
         const float* bp = f[i].pos;
         if (BotDown(i, bot, now)) continue;
+        if (FellOut(bp))
+        {
+            // Fell below the map: note last good spot, drop plan and respawn
+            if (!g_fellAt[i] || now - g_fellAt[i] > 3000)
+            {
+                g_fellAt[i] = now;
+                if (g_lastGood[i][0] || g_lastGood[i][1] || g_lastGood[i][2])
+                    NavNoteDanger({ g_lastGood[i][0], g_lastGood[i][1], g_lastGood[i][2] }, now);
+                if (g_brain[i].mode == BRAIN_POI && g_brain[i].poi >= 0 && g_brain[i].poi < BRAIN_MAX_POIS)
+                {
+                    g_brain[i].blocked[g_brain[i].poi] = now + 60000;
+                    if (!g_brain[i].blocked[g_brain[i].poi]) g_brain[i].blocked[g_brain[i].poi] = 1;
+                }
+                g_target[i] = 0;
+                g_botNav[i] = BotNavState();
+                BOT_LOG("bot %p fell below the map at %.0f %.0f %.0f, respawning away from it", bot, bp[0], bp[1], bp[2]);
+                EnterState(bot, STATE_DEATH);
+            }
+            continue;
+        }
+        memcpy(g_lastGood[i], bp, sizeof(g_lastGood[i]));
         SpawnCrowd(i, bot, f, n, now);
         if (g_ggOn) GgSyncKit(i, bot);
         ReportUsage(i, bot, now);
@@ -5856,16 +5269,8 @@ static void DriveBots(void* local)
             continue;
         }
         if (!ok) { BOT_LOG("input faulted, dropping bot %p", bot); g_bots[i] = 0; continue; }
-        {
-            // Some bots take wall jumps along their paths for a while, only with SP to spare
-            Move& mv = g_move[i];
-            if (!mv.wjPrefAt || Due(now, mv.wjPrefAt))
-            {
-                mv.wjPref = Chance(0.6f);
-                mv.wjPrefAt = now + 12000 + Rand() % 6000;
-            }
-            nav.wallJumps = mv.wjPref && BotSp(i, bot, now) >= WALL_JUMP_SP + 30.0f;
-        }
+        // Any bot with SP may take wall jumps; paths only include quick ones
+        nav.wallJumps = BotSp(i, bot, now) >= WALL_JUMP_SP + 30.0f;
         if (g_swing[i].kind != SWING_NONE)
         {
             Swing& w = g_swing[i];
@@ -5980,6 +5385,22 @@ static void DriveBots(void* local)
             continue;
         }
         if (UnstickBot(i, f, n, now)) continue;
+        // Repeatedly stuck in one spot: skip to the next waypoint
+        if (g_botNav[i].spotEscapes >= 3 && g_botNav[i].spotAt && now - g_botNav[i].spotAt < 5000 &&
+            g_botNav[i].next < g_botNav[i].path.size())
+        {
+            const Vec3& wp = g_botNav[i].path[g_botNav[i].next].pos;
+            float dx = wp.x - bp[0], dz = wp.z - bp[2];
+            if (dx * dx + dz * dz < 800.0f * 800.0f)
+            {
+                float q[3] = { wp.x, wp.y, wp.z };
+                BOT_LOG("bot %p stuck for too long, moved on to its next waypoint %.0f %.0f %.0f", bot, q[0], q[1], q[2]);
+                MoveActor(bot, q);
+                ResetBotNav(i);
+                continue;
+            }
+            g_botNav[i].spotEscapes = 0;
+        }
 
         int t = -1;
         if (g_chaseMe)
@@ -5988,6 +5409,34 @@ static void DriveBots(void* local)
             g_target[i] = t >= 0 ? f[t].actor : 0;
         }
         else t = Perceive(i, f, n, ffa, now);
+        // Touchdown: carrier ignores distant fights, grabs a nearby free ball
+        if (ClientRoomRule() == S4_RULE_TOUCHDOWN)
+        {
+            float ballPos[3];
+            uint64_t holder = 0;
+            bool hasBall = BallState(ballPos, &holder);
+            int holderJ = hasBall ? TouchdownHolder(f, n, holder) : -1;
+            if (hasBall && TouchdownCarrying(f[i].actor))
+            {
+                if (t >= 0)
+                {
+                    float dx = f[t].pos[0] - bp[0], dz = f[t].pos[2] - bp[2];
+                    if (dx * dx + dz * dz > 150.0f * 150.0f) t = -1;
+                }
+            }
+            else if (hasBall && holderJ >= 0 && f[holderJ].key != f[i].key)
+            {
+                // Enemy carrier outranks a nearby fighter
+                if (InSight(i, bp, f[holderJ].pos, f[holderJ].actor, now)) t = holderJ;
+            }
+            else if (hasBall && holder == 0 && t >= 0)
+            {
+                // Free ball beats distant fights
+                float bx = ballPos[0] - bp[0], bz = ballPos[2] - bp[2];
+                float ex = f[t].pos[0] - bp[0], ez = f[t].pos[2] - bp[2];
+                if (bx * bx + bz * bz < 900.0f * 900.0f && ex * ex + ez * ez > 300.0f * 300.0f) t = -1;
+            }
+        }
         if (t >= 0 && SpawnEscaping(i, now))
         {
             // Getting away from a crowded spawn: only fights an enemy right on it
@@ -6038,9 +5487,13 @@ static void DriveBots(void* local)
             Vec3 to;
             bool chase = !g_chaseMe && !escaping && (MemoryGoal(i, bp, now, to) || NoiseGoal(i, bp, now, to));
             bool stay = false, followRun = false;
-            bool follow = !chase && !escaping && TeamFollow(i, bot, f, n, now, to, stay, followRun);
-            bool walk = chase || (follow && !stay) || (!follow && !g_chaseMe && BrainGoalFor(i, f, n, ffa, mesh, now, to));
-            bool hunting = chase || g_brain[i].mode == BRAIN_HUNT || g_brain[i].mode == BRAIN_POI;
+            // Touchdown objective beats roaming
+            bool td = !chase && !escaping && TouchdownGoal(i, f, now, to);
+            // Team sightings are worth investigating
+            bool share = !chase && !escaping && !td && SharedGoal(i, f, now, ffa, to);
+            bool follow = !chase && !escaping && !td && !share && TeamFollow(i, bot, f, n, now, to, stay, followRun);
+            bool walk = chase || td || share || (follow && !stay) || (!follow && !td && !share && !g_chaseMe && BrainGoalFor(i, f, n, ffa, mesh, now, to));
+
             // Answering a call for help it runs all the way
             bool helping = s.noiseGoal && g_teamPlay && !Due(now, g_team[i].helpUntil);
             int hs = HeldSlot(bot);
@@ -6050,7 +5503,8 @@ static void DriveBots(void* local)
             {
                 float gx = to.x - bp[0], gz = to.z - bp[2];
                 float gl = sqrtf(gx * gx + gz * gz);
-                bool run = gl > 250.0f && (follow ? followRun : helping || escaping || PeriodRun(i, hunting, now));
+                // Always run to goals (RunInput still checks room/SP)
+                bool run = gl > 250.0f && (follow ? followRun : true);
                 WalkTo(i, bot, f, n, mesh, to, gl, gunHeld, false, true, now, ok, run);
             }
             else if (ok)
@@ -6250,6 +5704,12 @@ static void HoldBots()
         if (!bot || g_life[i].step == LIFE_HELD) continue;
         EndSwing(i, bot);
         g_botNav[i] = BotNavState();
+        // Clear stale tracking from the previous round
+        g_target[i] = 0;
+        g_sense[i].visible = false;
+        g_sense[i].seenAt = 0;
+        g_aim[i].at = 0;
+        g_walked[i] = Walked();
         PlaceAtSpawn(bot);
         bool ghost = EnterState(bot, STATE_GHOST);
         g_life[i].step = LIFE_HELD;
@@ -6273,7 +5733,6 @@ static void ReleaseBots()
 // Result screen: each client puts its own actor in the result action and sends it to the others.
 // That action ranks the actor shortly after and adds the winning team's top five to the result panels.
 // Bots have no client, so every player's game puts them in it locally.
-static const int STATE_RESULT = 0x1B;
 static const int OFF_RESULT_RANK = 0x2BC;
 static void ResultPose(bool result)
 {
@@ -6309,6 +5768,20 @@ static char __fastcall HookSubstate(void* self, void* edx, int a1, int a2, uint3
 {
     uint32_t s = 0;
     __try { s = *sub; } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    // Second half: sides swapped, clear first-half avoids and stuck counters
+    if (s == 3 && g_halftime)
+    {
+        NavForgetFailures();
+        const DWORD now = GetTickCount();
+        for (int i = 0; i < MAX_BOTS; i++)
+        {
+            ResetBotNav(i);
+            BrainReset(g_brain[i], now);
+            g_walked[i] = Walked();
+            g_target[i] = 0;
+        }
+        BOT_LOG("second half: bot pathing state reset");
+    }
     g_halftime = s == 2;
     g_breakIn = g_resultIn = false;
     if (s == 1) memset(g_navNotes, 0, sizeof(g_navNotes));
@@ -6485,82 +5958,8 @@ static void CalmBots(void* local)
     }
 }
 
-// Takes the actor out of every team, so the game no longer updates or finds it. The object itself is left alone.
-static bool RemoveActor(void* actor)
-{
-    void* teams[16];
-    int n = GetTeams(teams, 16);
-    bool removed = false;
-    for (int k = 0; k < n; k++)
-    {
-        __try { removed |= (((uint8_t (__fastcall*)(void*, void*, void*))0x4D7980)(teams[k], 0, actor) & 0xFF) != 0; }
-        __except (EXCEPTION_EXECUTE_HANDLER) {}
-    }
-    return removed;
-}
 
-// Leaving the waiting room or coming back to it: every bot actor is removed and the roster
-// spawns a fresh one for where the player now is
-static void ResetRosterBots()
-{
-    DWORD now = GetTickCount();
-    for (int i = 0; i < MAX_ROSTER; i++)
-    {
-        RosterBot& b = g_roster[i];
-        if (!b.used) continue;
-        SetRoomState(b.lo, ROOM_STATE_LOBBY);
-        b.resume = false;
-        void* actor = b.actor ? b.actor : FindActorById(b.lo, 0);
-        if (!actor) continue;
-        for (int k = 0; k < MAX_BOTS; k++) if (g_bots[k] == actor) EndSwing(k, actor);
-        StandStill(actor);
-        ForgetBot(actor);
-        for (int k = 0; k < MAX_PENDING; k++) if (g_pending[k].actor == actor) g_pending[k].actor = 0;
-        for (int k = 0; k < MAX_BOTS; k++) if (g_target[k] == actor) g_target[k] = 0;
-        ResetWander(i);
-        b.standbyKey = 0xFF;
-        bool removed = RemoveActor(actor);
-        if (removed && FindActorById(b.lo, 0) != actor)
-        {
-            float p[3];
-            if (GetPos(actor, p)) { p[1] -= 100000.0f; MoveActor(actor, p); }
-            b.actor = 0;
-            b.tries = 0;
-            b.nextTry = now + 300;
-            BOT_LOG("bot %u actor %p removed, a fresh one follows", b.lo, actor);
-            continue;
-        }
-        // Could not take it out: put the weapon away and stand it idle instead
-        int cleared = api->ClearWeaponSlot(actor, 0);
-        RefreshWeapons(actor);
-        SetActionById(actor, 3);
-        BOT_LOG("bot %u actor %p could not be removed, reset in place (weapon cleared %d, action %d)", b.lo, actor, cleared, ActionId(actor));
-    }
-}
 
-// A dead bot's actor is taken out of the game and a fresh one appears at a spawn point,
-// avoiding the one the bot used last. False when the actor could not be removed yet.
-static bool RespawnFresh(int i, void* bot, DWORD now)
-{
-    RosterBot* b = 0;
-    for (int k = 0; k < MAX_ROSTER; k++) if (g_roster[k].used && g_roster[k].actor == bot) b = &g_roster[k];
-    if (!b) return false;
-    if (!RemoveActor(bot) || FindActorById(b->lo, 0) == bot)
-    {
-        BOT_LOG("bot %p could not be removed, retrying", bot);
-        return false;
-    }
-    EndSwing(i, bot);
-    g_bots[i] = 0;
-    for (int k = 0; k < MAX_PENDING; k++) if (g_pending[k].actor == bot) g_pending[k].actor = 0;
-    for (int k = 0; k < MAX_BOTS; k++) if (g_target[k] == bot) g_target[k] = 0;
-    float p[3];
-    if (GetPos(bot, p)) { p[1] -= 100000.0f; MoveActor(bot, p); }
-    b->actor = 0;
-    b->tries = 0;
-    b->nextTry = now;
-    return true;
-}
 
 // Times the local player from going down to respawning. Downs that span half time,
 // a round break or an elimination round are not counted.
@@ -6588,191 +5987,7 @@ static void TimeLocalRespawn(void* local)
     BOT_LOG("local player respawned after %u ms, bot respawn delay %u ms", took, g_respawnMs);
 }
 
-// Waiting area: now and then a bot walks a short way or hops around, staying near where it appeared
-static const int   WANDER_CHANCE = 60;
-static const float WANDER_RADIUS = 500.0f;
-struct Wander { void* actor; float home[3]; DWORD next, end, hopAt, settleAt, oddSince; float dir[3]; int hops; bool walk; };
-static Wander g_wander[MAX_ROSTER];
-static void ResetWander(int i) { g_wander[i].actor = 0; }
 
-// The master's game picks the waiting room moves and sends each one, the other games play them back
-static bool WanderLeader() { return IsBotHost(); }
-
-static void SendWander(int i, int cmd, const float* dir, const float* pos)
-{
-    if (!g_masterLo || g_masterLo != LocalLo()) return;
-    SyncWander m;
-    SyncHead(m.h, SYNC_WANDER);
-    m.lo = g_roster[i].lo;
-    m.cmd = (uint8_t)cmd;
-    memcpy(m.dir, dir, sizeof(m.dir));
-    memcpy(m.pos, pos, sizeof(m.pos));
-    if (SendSync(&m, sizeof(m), true)) g_txWander++;
-}
-
-static void OnBotWander(const SyncWander& m)
-{
-    if (!g_inLobby || WanderLeader()) return;
-    RosterBot* rb = RosterByLo(m.lo);
-    if (!rb || !rb->actor) return;
-    g_rxWander++;
-    int i = (int)(rb - g_roster);
-    Wander& w = g_wander[i];
-    void* bot = rb->actor;
-    float p[3];
-    if (GetPos(bot, p))
-    {
-        if (w.actor != bot) { w = Wander(); w.actor = bot; memcpy(w.home, p, sizeof(p)); }
-        float dx = m.pos[0] - p[0], dy = m.pos[1] - p[1], dz = m.pos[2] - p[2];
-        if (dx * dx + dy * dy + dz * dz > 40.0f * 40.0f) MoveActor(bot, m.pos);
-    }
-    float dir[3] = { m.dir[0], m.dir[1], m.dir[2] };
-    if (m.cmd == INPUT_MOVE)
-    {
-        memcpy(w.dir, dir, sizeof(dir));
-        w.walk = true;
-        w.hops = 0;
-        // A stop always follows, this only ends a walk whose stop never came
-        w.end = GetTickCount() + 5000;
-        FaceDir(bot, w.dir);
-    }
-    else if (m.cmd == INPUT_JUMP) SendInput(bot, INPUT_JUMP, dir);
-    else if (m.cmd == INPUT_STOP)
-    {
-        w.walk = false;
-        w.hops = 0;
-        SendInput(bot, INPUT_STOP, dir);
-    }
-}
-
-static void LobbyWander()
-{
-    DWORD now = GetTickCount();
-    float zero[3] = { 0, 0, 0 };
-    bool leader = WanderLeader();
-    for (int i = 0; i < MAX_ROSTER; i++)
-    {
-        Wander& w = g_wander[i];
-        void* bot = g_roster[i].used ? g_roster[i].actor : 0;
-        if (!bot) { w.actor = 0; continue; }
-        float p[3];
-        if (!GetPos(bot, p)) continue;
-        if (w.actor != bot)
-        {
-            w = Wander();
-            w.actor = bot;
-            memcpy(w.home, p, sizeof(p));
-            w.next = now + 2000 + rand() % 4000;
-            continue;
-        }
-        if (w.walk || w.hops)
-        {
-            if (w.walk) SendInput(bot, INPUT_MOVE, w.dir);
-            if (w.hops && Due(now, w.hopAt))
-            {
-                float d[3] = { 0, 0, 0 };
-                if (w.walk) memcpy(d, w.dir, sizeof(d));
-                SendInput(bot, INPUT_JUMP, d);
-                SendWander(i, INPUT_JUMP, d, p);
-                w.hops--;
-                w.hopAt = now + 700 + rand() % 400;
-            }
-            if (Due(now, w.end) && !w.hops)
-            {
-                w.walk = false;
-                SendInput(bot, INPUT_STOP, zero);
-                SendWander(i, INPUT_STOP, zero, p);
-            }
-            continue;
-        }
-        // A run animation left over after stopping (a landing can pick the move back up) is stopped again.
-        // An actor left in any other action, like a landing that never ends, is put back to standing.
-        // The airborne action is left to the game.
-        if (Due(now, w.settleAt))
-        {
-            w.settleAt = now + 100;
-            int a = ActionId(bot);
-            if (a == 6 || a == 10) StandStill(bot);
-            if (a == 3 || a == 5 || a == 8) w.oddSince = 0;
-            else if (!w.oddSince) w.oddSince = now;
-            else if (now - w.oddSince > 450)
-            {
-                SetActionById(bot, 3);
-                BOT_LOG("bot %p stuck in action %d, standing -> %d", bot, a, ActionId(bot));
-                w.oddSince = 0;
-            }
-            else if (now - w.oddSince > 250) StandStill(bot);
-        }
-        if (!leader || !Due(now, w.next)) continue;
-        w.next = now + 3000 + rand() % 6000;
-        if (rand() % 100 >= WANDER_CHANCE) continue;
-
-        float a = (rand() % 6283) / 1000.0f;
-        w.dir[0] = cosf(a); w.dir[1] = 0.0f; w.dir[2] = sinf(a);
-        float dx = w.home[0] - p[0], dz = w.home[2] - p[2];
-        float len = sqrtf(dx * dx + dz * dz);
-        if (len > WANDER_RADIUS) { w.dir[0] = dx / len; w.dir[2] = dz / len; }
-
-        int kind = rand() % 100;
-        w.walk = kind < 70;
-        w.hops = kind >= 45 ? 1 + rand() % 3 : 0;
-        w.hopAt = now + (w.walk ? 200 + rand() % 500 : 0);
-        w.end = now + 500 + rand() % 1500;
-        if (w.walk)
-        {
-            FaceDir(bot, w.dir);
-            SendWander(i, INPUT_MOVE, w.dir, p);
-        }
-    }
-}
-
-// Bot sync messages arrive with the players' P2P event packets and are handled at the start of the next frame
-static const int RX_SLOTS = 32, RX_MAX = 1024;
-struct RxSlot { int len; uint8_t data[RX_MAX]; };
-static RxSlot g_rx[RX_SLOTS];
-static int g_rxHead, g_rxCount;
-static CRITICAL_SECTION g_rxLock;
-
-typedef char (__fastcall* P2PRecvFn)(void* self, void* edx, int hostId, void* ctx, char* compressed, void* data);
-static P2PRecvFn OrigP2PRecv;
-static char __fastcall HookP2PRecv(void* self, void* edx, int hostId, void* ctx, char* compressed, void* data)
-{
-    const uint8_t* p = 0;
-    int len = 0;
-    __try
-    {
-        if (compressed && !*compressed && data)
-        {
-            p = *(const uint8_t**)((char*)data + 8);
-            len = *(int*)((char*)data + 0xC);
-            if (!p || len < (int)sizeof(SyncHeader) || p[0] != SYNC_MAGIC) p = 0;
-        }
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) { p = 0; }
-    if (!p) return OrigP2PRecv(self, edx, hostId, ctx, compressed, data);
-    EnterCriticalSection(&g_rxLock);
-    if (g_rxCount < RX_SLOTS && len <= RX_MAX)
-    {
-        RxSlot& s = g_rx[(g_rxHead + g_rxCount) % RX_SLOTS];
-        __try { memcpy(s.data, p, len); s.len = len; g_rxCount++; }
-        __except (EXCEPTION_EXECUTE_HANDLER) {}
-    }
-    else g_rxDropped++;
-    LeaveCriticalSection(&g_rxLock);
-    return 1;
-}
-
-// ChangeMaster_Ack: sent when entering a room and whenever the master changes
-typedef char (__fastcall* ChangeMasterFn)(void* self, void* edx, int a1, int a2, uint32_t* id);
-static ChangeMasterFn OrigChangeMaster;
-static char __fastcall HookChangeMaster(void* self, void* edx, int a1, int a2, uint32_t* id)
-{
-    uint32_t lo = 0;
-    __try { lo = id ? id[0] : 0; } __except (EXCEPTION_EXECUTE_HANDLER) {}
-    if (lo != g_masterLo) BOT_LOG("room master %u%s", lo, lo == LocalLo() ? " (this game)" : "");
-    g_masterLo = lo;
-    return OrigChangeMaster(self, edx, a1, a2, id);
-}
 
 static bool RemoteHuman(void* actor)
 {
@@ -6786,25 +6001,9 @@ static bool RemoteHuman(void* actor)
 // the master's game decides every hit a bot takes: a player's hit on a bot is shown on their game right away
 // and sent to the master's game, which plays it on its own bot.
 typedef void (__fastcall* ApplyDamageFn)(void* actor, void* edx, void* info, uint8_t* applied);
-static ApplyDamageFn OrigApplyDamage;
-static DWORD g_localHitAt[MAX_BOTS];
+ApplyDamageFn OrigApplyDamage;
+DWORD g_localHitAt[MAX_BOTS];
 
-static void SendBotHit(void* bot, void* info)
-{
-    RosterBot* rb = RosterOf(bot);
-    if (!rb) return;
-    SyncHit m;
-    SyncHead(m.h, SYNC_HIT);
-    m.lo = rb->lo;
-    m.gen = rb->gen;
-    __try
-    {
-        if (*(uintptr_t*)info != ADDR_ATTACK_INFO_VT) return;
-        memcpy(m.info, (char*)info + 8, sizeof(m.info));
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) { return; }
-    if (SendSync(&m, sizeof(m), true)) g_txHits++;
-}
 
 // The game tells allies apart by an actor's "not on the local player's side" flag, comparing the
 // attacker's flag with the target's. In free for all rooms everyone but the local player shares 1,
@@ -6860,7 +6059,8 @@ static void __fastcall HookApplyDamage(void* actor, void* edx, void* info, uint8
         bool fromBot = from >= BOT_ID_BASE;
         bool drop = (g_puppets && owned && from != me)
                  || (g_syncHost && owned && !fromBot && from && from != me)
-                 || (fromBot && RemoteHuman(actor));
+                 // Drop bot hits on remote humans too (even if id is unreadable)
+                 || (fromBot && actor && actor != g_local && !owned);
         if (drop)
         {
             if (applied) *applied = 0;
@@ -7080,499 +6280,42 @@ static void __fastcall HookGrenadeStart(void* ecx, void* edx)
     __except (EXCEPTION_EXECUTE_HANDLER) { BOT_LOG("could not place grenade %p at its shooter", ecx); }
 }
 
-static void SetHp(void* actor, float hp)
-{
-    __try { ((void (__fastcall*)(void*, void*, float))0x4BA200)(actor, 0, hp); }
-    __except (EXCEPTION_EXECUTE_HANDLER) {}
-}
 
-// A player's hit on a bot, played on the master's game with a fresh attack info like a received damage packet
-static void OnBotHit(const SyncHit& m)
-{
-    g_rxHits++;
-    if (!g_syncHost) return;
-    RosterBot* rb = RosterByLo(m.lo);
-    int i = rb ? BotIndex(rb->actor) : -1;
-    uint32_t from;
-    memcpy(&from, m.info + 8, 4);
-    if (i < 0 || rb->gen != m.gen || from != m.h.sender || g_life[i].step != LIFE_ALIVE || !CanBeHit(rb->actor)) return;
-    void* bot = rb->actor;
-    float before = ActorHp(bot);
-    uint8_t applied = 0;
-    __try
-    {
-        char* info = (char*)(*(void* (__cdecl**)(size_t))ADDR_OPERATOR_NEW)(ATTACK_INFO_SIZE);
-        if (!info) return;
-        ((void* (__fastcall*)(void*))ADDR_ATTACK_INFO_NEW)(info);
-        memcpy(info + 8, m.info, sizeof(m.info));
-        // Held here while the bot takes it; the bot keeps its own reference as its last hit
-        *(int*)(info + 4) = 1;
-        OrigApplyDamage(bot, 0, info, &applied);
-        ((void (__fastcall*)(void*))(*(void***)info)[2])(info);
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) { BOT_LOG("bot %u: player %u's hit failed", m.lo, from); return; }
-    g_hitsTaken++;
-    float after = ActorHp(bot);
-    if (g_hitsTaken <= 20 || after <= 0.0f)
-        BOT_LOG("bot %u took player %u's hit: hp %.1f -> %.1f (applied %d)", m.lo, from, before, after, applied);
-}
 
-static void OnBotState(const uint8_t* p, int len, DWORD now)
-{
-    const int head = (int)sizeof(SyncHeader) + 1;
-    if (len < head) return;
-    int count = p[sizeof(SyncHeader)];
-    if (len < head + count * (int)sizeof(SyncBot)) return;
-    if (!g_rxStates++) BOT_LOG("bot state from the room master %u (%d bots)", g_masterLo, count);
-    g_hostSeenAt = now;
-    for (int k = 0; k < count; k++)
-    {
-        SyncBot b;
-        memcpy(&b, p + head + k * sizeof(SyncBot), sizeof(b));
-        RosterBot* rb = RosterByLo(b.lo);
-        if (!rb) continue;
-        HostBot& h = rb->host;
-        h.at = now;
-        h.gen = b.gen;
-        h.flags = b.flags;
-        h.action = b.action;
-        h.life = b.life;
-        memcpy(h.pos, b.pos, sizeof(h.pos));
-        h.vel[0] = b.vel[0];
-        h.vel[1] = b.vel[1];
-        h.move[0] = b.move[0] / 127.0f;
-        h.move[1] = b.move[1] / 127.0f;
-        h.hp = b.hp / 10.0f;
-        h.slot = b.slot;
-        void* bot = rb->actor;
-        int i = BotIndex(bot);
-        if (i < 0 || !g_puppets || g_life[i].step != LIFE_ALIVE || rb->gen != h.gen) continue;
-        // Puppet HP follows the master's; right after this player's own hit it is only lowered, the master's catches up
-        float hp = ActorHp(bot);
-        if (h.hp > 0.0f && hp > 0.0f && (hp > h.hp + 1.0f || (hp < h.hp - 1.0f && now - g_localHitAt[i] > 1000))) SetHp(bot, h.hp);
-    }
-}
 
-// Button presses are played back in order, one press per frame so the game sees it before its release
-static void OnBotEvent(const SyncEvent& m)
-{
-    g_rxEvents++;
-    RosterBot* rb = RosterByLo(m.lo);
-    int i = rb ? BotIndex(rb->actor) : -1;
-    if (i < 0 || !g_puppets || g_life[i].step != LIFE_ALIVE || rb->gen != m.gen) return;
-    Puppet& pp = g_puppet[i];
-    if (pp.qCount >= PUPPET_QUEUE) { g_rxDropped++; return; }
-    int s = (pp.qHead + pp.qCount++) % PUPPET_QUEUE;
-    pp.qCmd[s] = m.cmd;
-    memcpy(pp.qDir[s], m.dir, sizeof(m.dir));
-}
 
-static void HandleSync(const uint8_t* p, int len, DWORD now)
-{
-    SyncHeader h;
-    memcpy(&h, p, sizeof(h));
-    if (h.sender == LocalLo()) return;
-    if (h.type == SYNC_HIT && len >= (int)sizeof(SyncHit))
-    {
-        SyncHit m;
-        memcpy(&m, p, sizeof(m));
-        OnBotHit(m);
-        return;
-    }
-    // Only the current master's game speaks for the bots
-    if (!g_masterLo || h.sender != g_masterLo) return;
-    if (h.type == SYNC_STATE) OnBotState(p, len, now);
-    else if (h.type == SYNC_WANDER && len >= (int)sizeof(SyncWander))
-    {
-        SyncWander m;
-        memcpy(&m, p, sizeof(m));
-        OnBotWander(m);
-    }
-    else if (h.type == SYNC_EVENT && len >= (int)sizeof(SyncEvent))
-    {
-        SyncEvent m;
-        memcpy(&m, p, sizeof(m));
-        OnBotEvent(m);
-    }
-}
 
-static void DrainSync(DWORD now)
-{
-    static RxSlot s;
-    for (;;)
-    {
-        EnterCriticalSection(&g_rxLock);
-        bool got = g_rxCount > 0;
-        if (got)
-        {
-            s.len = g_rx[g_rxHead].len;
-            memcpy(s.data, g_rx[g_rxHead].data, s.len);
-            g_rxHead = (g_rxHead + 1) % RX_SLOTS;
-            g_rxCount--;
-        }
-        LeaveCriticalSection(&g_rxLock);
-        if (!got) break;
-        HandleSync(s.data, s.len, now);
-    }
-}
 
-static int16_t Clamp16(float v) { return (int16_t)(v < -32767.0f ? -32767.0f : v > 32767.0f ? 32767.0f : v); }
-static int8_t Clamp8(float v) { return (int8_t)(v < -1.0f ? -127.0f : v > 1.0f ? 127.0f : v * 127.0f); }
 
-// The master's game sends where its bots are and what they do, ten times a second
-static void BroadcastBots(DWORD now)
-{
-    static DWORD last;
-    static void* lastActor[MAX_BOTS];
-    static float lastPos[MAX_BOTS][3];
-    static DWORD lastAt[MAX_BOTS];
-    if (now - last < 100) return;
-    last = now;
-    const int head = (int)sizeof(SyncHeader) + 1;
-    uint8_t buf[sizeof(SyncHeader) + 1 + MAX_BOTS * sizeof(SyncBot)];
-    SyncHeader h;
-    SyncHead(h, SYNC_STATE);
-    memcpy(buf, &h, sizeof(h));
-    int count = 0;
-    for (int i = 0; i < MAX_BOTS; i++)
-    {
-        void* bot = g_bots[i];
-        RosterBot* rb = RosterOf(bot);
-        float p[3];
-        if (!rb || !GetPos(bot, p)) continue;
-        SyncBot b;
-        memset(&b, 0, sizeof(b));
-        b.lo = rb->lo;
-        memcpy(b.pos, p, sizeof(p));
-        if (lastActor[i] == bot && now != lastAt[i] && now - lastAt[i] <= 500)
-        {
-            float dt = (now - lastAt[i]) / 1000.0f;
-            b.vel[0] = Clamp16((p[0] - lastPos[i][0]) / dt);
-            b.vel[1] = Clamp16((p[2] - lastPos[i][2]) / dt);
-        }
-        lastActor[i] = bot;
-        lastAt[i] = now;
-        memcpy(lastPos[i], p, sizeof(p));
-        if (g_sentMoveAt[i] && now - g_sentMoveAt[i] < 250)
-        {
-            b.flags |= HOST_WALKING;
-            b.move[0] = Clamp8(g_sentMove[i][0]);
-            b.move[1] = Clamp8(g_sentMove[i][1]);
-        }
-        b.action = (int8_t)ActionId(bot);
-        b.life = (uint8_t)g_life[i].step;
-        b.gen = rb->gen;
-        float hp = ActorHp(bot) * 10.0f;
-        b.hp = Clamp16(hp < 0.0f ? 0.0f : hp);
-        int hs = HeldSlot(bot);
-        b.slot = hs >= 0 ? (uint8_t)hs : 0xFF;
-        memcpy(buf + head + count * sizeof(SyncBot), &b, sizeof(b));
-        count++;
-    }
-    if (!count) return;
-    buf[sizeof(SyncHeader)] = (uint8_t)count;
-    if (SendSync(buf, head + count * (int)sizeof(SyncBot), false)) g_txStates++;
-}
 
-// This game takes the bots over from the master's game: living bots carry on where they are, dead ones
-// wait out the rest of their respawn, and bots between lives come back where the old master had them
-static void TakeOverBots(DWORD now)
-{
-    bool chaser = ClientRoomRule() == S4_RULE_CHASER;
-    int alive = 0, down = 0, resumed = 0;
-    for (int k = 0; k < MAX_ROSTER; k++)
-    {
-        RosterBot& b = g_roster[k];
-        if (!b.used) continue;
-        if ((int8_t)(b.host.gen - b.gen) > 0) b.gen = b.host.gen;
-        b.resume = b.host.at && HostAlive(b.host) && !IsDriven(b.actor);
-        if (b.resume) resumed++;
-    }
-    for (int i = 0; i < MAX_BOTS; i++)
-    {
-        void* bot = g_bots[i];
-        if (!bot) continue;
-        RosterBot* rb = RosterOf(bot);
-        Life& l = g_life[i];
-        g_nextAttack[i] = now + 500;
-        g_unstick[i] = Unstick();
-        g_roam[i] = Roam();
-        g_target[i] = 0;
-        g_sense[i] = Sense();
-        g_team[i] = Team();
-        if (l.step == LIFE_ALIVE) { alive++; continue; }
-        down++;
-        if (rb && rb->host.at && HostAlive(rb->host))
-        {
-            // Went down only on this game: back right away in the old master's spot
-            l.step = LIFE_DEAD;
-            l.at = now;
-            rb->resume = true;
-            resumed++;
-        }
-        else if (chaser) l.step = LIFE_ELIMINATED;
-        else
-        {
-            DWORD due = l.at + g_respawnMs;
-            l.step = LIFE_DEAD;
-            l.at = Due(now, due) ? now : due;
-        }
-    }
-    BOT_LOG("bot sync: took over %d living and %d down bots, %d come back in the old master's spot", alive, down, resumed);
-}
-
-// The master's game runs the bots, the other games show them as puppets while its state keeps coming
-static DWORD g_matchStart;
-static void UpdateSyncMode(void* local, DWORD now)
-{
-    if (!local) g_matchStart = 0;
-    else if (!g_matchStart) g_matchStart = now;
-    bool host = local && g_masterLo && g_masterLo == LocalLo();
-    bool puppets = local && !IsBotHost() && ((g_hostSeenAt && now - g_hostSeenAt < HOST_STALE_MS) || now - g_matchStart < 10000);
-    if (host == g_syncHost && puppets == g_puppets) return;
-    if (local)
-        BOT_LOG("bot sync: %s (master %u, this game %u)", host ? "this game runs the bots" : puppets ? "bots follow the master's game" : "bots run on this game",
-                g_masterLo, LocalLo());
-    bool takeOver = local && g_puppets && !puppets;
-    bool handOver = local && !g_puppets && puppets;
-    g_syncHost = host;
-    g_puppets = puppets;
-    if (takeOver || handOver)
-        for (int i = 0; i < MAX_BOTS; i++)
-            if (g_bots[i]) { EndSwing(i, g_bots[i]); g_botNav[i] = BotNavState(); }
-    if (takeOver) TakeOverBots(now);
-    if (handOver)
-    {
-        // Puppets count a life from when it ended
-        for (int k = 0; k < MAX_ROSTER; k++) g_roster[k].resume = false;
-        for (int i = 0; i < MAX_BOTS; i++)
-            if (g_bots[i] && g_life[i].step != LIFE_ALIVE) { g_life[i].step = LIFE_DEAD; g_life[i].at = now; }
-    }
-}
-
-static bool IsPress(int cmd) { return cmd == INPUT_ATTACK1_DOWN || cmd == INPUT_MELEE_WEAK || cmd == INPUT_ATTACK2_DOWN; }
-
-static bool HoldsGun(int i, void* bot)
+bool HoldsGun(int i, void* bot)
 {
     int hs = HeldSlot(bot);
     return hs >= 0 && g_kit[i].w[hs].cls > WC_MELEE;
 }
 
-// The puppet looks where the master's bot looked when it pressed
-static void PuppetAim(int i, void* bot, const float* d, DWORD now, bool snap)
-{
-    float p[3];
-    if (!GetPos(bot, p)) return;
-    float len = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-    if (!_finite(len) || len < 0.01f) return;
-    float eye[3] = { p[0], p[1] + EYE_HEIGHT, p[2] };
-    float want[3] = { eye[0] + d[0] / len * 1000.0f, eye[1] + d[1] / len * 1000.0f, eye[2] + d[2] / len * 1000.0f };
-    TrackAim(i, eye, want, now, snap);
-}
 
-static void ApplyHostInput(int i, void* bot, int cmd, const float* d, DWORD now)
-{
-    Puppet& pp = g_puppet[i];
-    float dir[3] = { d[0], d[1], d[2] }, zero[3] = { 0, 0, 0 };
-    // Melee swings start from a standstill, guns fire on the move
-    if (pp.walking && IsPress(cmd) && !HoldsGun(i, bot)) { SendInput(bot, INPUT_STOP, zero); pp.walking = false; }
-    if (cmd >= INPUT_ATTACK1_HOLD && cmd <= INPUT_ATTACK2_TAP) PuppetAim(i, bot, dir, now, IsPress(cmd));
-    float flen = sqrtf(dir[0] * dir[0] + dir[2] * dir[2]);
-    if (_finite(flen) && flen > 0.01f)
-    {
-        float flat[3] = { dir[0] / flen, 0.0f, dir[2] / flen };
-        FaceDir(bot, flat);
-    }
-    SendInput(bot, cmd, dir);
-    if (cmd == INPUT_ATTACK1_DOWN) { pp.hold1 = true; pp.holdAt = now; memcpy(pp.holdDir, dir, sizeof(dir)); }
-    else if (cmd == INPUT_ATTACK1_HOLD && pp.hold1) memcpy(pp.holdDir, dir, sizeof(dir));
-    else if (cmd == INPUT_ATTACK1_END) pp.hold1 = false;
-    else if (cmd == INPUT_ATTACK2_DOWN) { pp.hold2 = true; pp.holdAt = now; memcpy(pp.holdDir, dir, sizeof(dir)); }
-    else if (cmd == INPUT_ATTACK2_TAP || cmd == INPUT_ATTACK2_END) pp.hold2 = false;
-    if (cmd >= INPUT_ATTACK1_DOWN && cmd <= INPUT_ATTACK2_TAP) pp.attackUntil = now + 300;
-}
-
-// Keeps a puppet on the master's bot: walks the way it walks, eases back onto its path, and only jumps
-// to its spot when it has been far off for a moment
-static void FollowHost(int i, void* bot, RosterBot* rb, int st, bool pressed, DWORD now)
-{
-    Puppet& pp = g_puppet[i];
-    const HostBot& h = rb->host;
-    float zero[3] = { 0, 0, 0 };
-    float p[3];
-    if (!GetPos(bot, p)) return;
-    DWORD age = now - h.at;
-    float ahead = (age < 200 ? age : 200) / 1000.0f;
-    float t[3] = { h.pos[0] + h.vel[0] * ahead, h.pos[1], h.pos[2] + h.vel[1] * ahead };
-    float dx = t[0] - p[0], dz = t[2] - p[2], dy = h.pos[1] - p[1];
-    float err = sqrtf(dx * dx + dz * dz);
-    bool air = h.action == STATE_AIRBORNE || st == STATE_AIRBORNE;
-    DWORD dt = pp.tickAt && now - pp.tickAt < 100 ? now - pp.tickAt : 16;
-    pp.tickAt = now;
-    bool off = err > 350.0f || fabsf(dy) > (air ? 600.0f : 250.0f);
-    if (!off) pp.farSince = 0;
-    else if (!pp.farSince) pp.farSince = now ? now : 1;
-    if (off && (err > 900.0f || now - pp.farSince > 300))
-    {
-        if (g_teleports < 30)
-            BOT_LOG("bot %u: puppet jumped to the master's spot, off by %.0f across and %.0f up (master action %d, puppet action %d)",
-                    rb->lo, err, dy, h.action, st);
-        MoveActor(bot, h.pos);
-        g_teleports++;
-        pp.farSince = 0;
-        return;
-    }
-    // Each frame the puppet is drawn a little onto the master's path while both stand on the same floor
-    if (err > 8.0f && !air && fabsf(dy) < 40.0f)
-    {
-        float k = dt * 0.006f;
-        if (k > 0.5f) k = 0.5f;
-        float sx = dx * k, sz = dz * k;
-        float step = sqrtf(sx * sx + sz * sz);
-        if (step > 12.0f) { sx *= 12.0f / step; sz *= 12.0f / step; }
-        float q[3] = { p[0] + sx, p[1], p[2] + sz };
-        MoveActor(bot, q);
-    }
-    bool gunHeld = HoldsGun(i, bot);
-    if (pressed || (!gunHeld && (pp.hold1 || pp.hold2 || !Due(now, pp.attackUntil)))) return;
-    float d[3] = { 0, 0, 0 };
-    if (h.flags & HOST_WALKING) { d[0] = h.move[0] + dx / 150.0f; d[2] = h.move[1] + dz / 150.0f; }
-    else if (err > 40.0f) { d[0] = dx; d[2] = dz; }
-    float len = sqrtf(d[0] * d[0] + d[2] * d[2]);
-    if (len > 0.01f)
-    {
-        d[0] /= len;
-        d[2] /= len;
-        SendInput(bot, INPUT_MOVE, d);
-        pp.walking = true;
-    }
-    else if (pp.walking) { SendInput(bot, INPUT_STOP, zero); pp.walking = false; }
-    // Runs while the master's bot runs
-    if (h.action == STATE_FASTRUN)
-    {
-        if ((st == STATE_NORMAL || st == STATE_MOVING) && len > 0.01f && Due(now, pp.runAt))
-        {
-            SendInput(bot, INPUT_FASTRUN, d);
-            pp.runAt = now + 400;
-        }
-    }
-    else if (st == STATE_FASTRUN)
-    {
-        SendInput(bot, INPUT_FASTRUN_END, d);
-        if (pp.walking) SendInput(bot, INPUT_MOVE, d);
-    }
-}
-
-// Puppets: walk toward where the master's bot is, press what it pressed, go down and come back with it
-static void DrivePuppets(DWORD now)
-{
-    float zero[3] = { 0, 0, 0 };
-    for (int i = 0; i < MAX_BOTS; i++)
-    {
-        void* bot = g_bots[i];
-        RosterBot* rb = RosterOf(bot);
-        if (!bot || !rb) continue;
-        Puppet& pp = g_puppet[i];
-        Life& l = g_life[i];
-        const HostBot& h = rb->host;
-        bool fresh = HostFresh(*rb, now);
-        if (l.step == LIFE_HELD || l.step == LIFE_ELIMINATED) { l.step = LIFE_DEAD; l.at = now; }
-        if (l.step != LIFE_ALIVE)
-        {
-            if (g_resultIn || !fresh || !HostAlive(h) || !Due(now, pp.retryAt)) continue;
-            if (h.gen != rb->gen || now - l.at > 3000)
-            {
-                if (RespawnFresh(i, bot, now)) BOT_LOG("bot %u comes back with the master's (life %u)", rb->lo, h.gen);
-                else pp.retryAt = now + 1000;
-            }
-            continue;
-        }
-        int st = ActionId(bot);
-        if (st == STATE_DEATH || st == STATE_GHOST || st == STATE_DESTRUCTION)
-        {
-            // Only the master's game counts it; a puppet that went down early comes back if the master's bot lives
-            EndSwing(i, bot);
-            l.step = LIFE_DEAD;
-            l.at = now;
-            BOT_LOG("bot %u went down on this game (state %d), the master's game decides", rb->lo, st);
-            continue;
-        }
-        if (fresh && (h.gen != rb->gen || !HostAlive(h)))
-        {
-            EndSwing(i, bot);
-            bool ok = EnterState(bot, h.action == STATE_GHOST ? STATE_GHOST : STATE_DEATH);
-            l.step = LIFE_DEAD;
-            l.at = now;
-            BOT_LOG("bot %u down on the master's game (action %d life %d), puppet down %d", rb->lo, h.action, h.life, ok);
-            continue;
-        }
-        if (st == STATE_RESULT) continue;
-
-        bool pressed = false;
-        while (pp.qCount)
-        {
-            int s = pp.qHead;
-            pp.qHead = (pp.qHead + 1) % PUPPET_QUEUE;
-            pp.qCount--;
-            ApplyHostInput(i, bot, pp.qCmd[s], pp.qDir[s], now);
-            if (IsPress(pp.qCmd[s])) { pressed = true; break; }
-        }
-        // A release that never arrives does not keep the button down
-        if ((pp.hold1 || pp.hold2) && now - pp.holdAt > 1500)
-        {
-            if (pp.hold1) SendInput(bot, INPUT_ATTACK1_END, pp.holdDir);
-            if (pp.hold2) SendInput(bot, INPUT_ATTACK2_END, pp.holdDir);
-            pp.hold1 = pp.hold2 = false;
-        }
-        if (pp.hold1) PuppetAim(i, bot, pp.holdDir, now, false);
-        // The puppet holds the weapon slot the master's bot holds
-        int hs = HeldSlot(bot);
-        if (fresh && h.slot < 3 && !pp.hold1 && !pp.hold2 && hs != h.slot)
-        {
-            if (!pp.slotAt) pp.slotAt = now + 1000;
-            else if (Due(now, pp.slotAt))
-            {
-                if (++pp.slotTries > 2)
-                {
-                    SelectSlot(bot, h.slot);
-                    BOT_LOG("bot %u: puppet slot %d selected directly (held %d)", rb->lo, h.slot, HeldSlot(bot));
-                    pp.slotTries = 0;
-                }
-                else SendInput(bot, INPUT_SLOT1 + h.slot, zero);
-                pp.slotAt = now + 1000;
-            }
-        }
-        else { pp.slotAt = 0; pp.slotTries = 0; }
-        if (fresh) FollowHost(i, bot, rb, st, pressed, now);
-        else if (pp.walking) { SendInput(bot, INPUT_STOP, zero); pp.walking = false; }
-        if (pp.hold1) SendInput(bot, INPUT_ATTACK1_HOLD, pp.holdDir);
-        if (pp.hold2) SendInput(bot, INPUT_ATTACK2_HOLD, pp.holdDir);
-    }
-}
-
-static void LogSyncStats(DWORD now)
-{
-    static DWORD last;
-    static uint32_t seen;
-    if (now - last < 5000) return;
-    last = now;
-    uint32_t sum = g_txStates + g_txEvents + g_txHits + g_rxStates + g_rxEvents + g_rxHits + g_hitsTaken + g_rxDropped + g_teleports + g_txWander + g_rxWander;
-    if (sum == seen) return;
-    seen = sum;
-    BOT_LOG("bot sync: sent %u states %u presses %u hits, got %u states %u presses %u hits (%u taken), %u dropped, %u puppet jumps, waiting room moves sent %u got %u",
-            g_txStates, g_txEvents, g_txHits, g_rxStates, g_rxEvents, g_rxHits, g_hitsTaken, g_rxDropped, g_teleports, g_txWander, g_rxWander);
-}
 
 // The game no longer has the bot's actor. Nothing touches the old object again; actors lost
 // mid match come back after the respawn delay, idle ones right away.
-static void LoseActor(int i, DWORD now)
+void LoseActor(int i, DWORD now)
 {
     RosterBot& b = g_roster[i];
     void* actor = b.actor;
     bool driven = IsDriven(actor);
     ForgetBot(actor);
     for (int k = 0; k < MAX_PENDING; k++) if (g_pending[k].actor == actor) g_pending[k].actor = 0;
-    for (int k = 0; k < MAX_BOTS; k++) if (g_target[k] == actor) g_target[k] = 0;
+    // Clear all refs to the freed actor, not just g_target (reused-memory hazard)
+    for (int k = 0; k < MAX_BOTS; k++)
+    {
+        if (g_target[k] == actor) g_target[k] = 0;
+        if (g_swing[k].target == actor) g_swing[k].target = 0;
+        if (g_melee[k].target == actor) g_melee[k].target = 0;
+        if (g_move[k].atkActor == actor) g_move[k].atkActor = 0;
+        if (g_gun[k].sightOf == actor) g_gun[k].sightOf = 0;
+        if (g_team[k].lead == actor) g_team[k].lead = 0;
+        if (g_gg[k].target == actor) g_gg[k].target = 0;
+    }
     ResetWander(i);
     b.actor = 0;
     b.standbyKey = 0xFF;
@@ -7581,27 +6324,11 @@ static void LoseActor(int i, DWORD now)
     BOT_LOG("bot %u actor %p gone, new actor in %u ms", b.lo, actor, b.nextTry - now);
 }
 
-// Leaving a room frees every actor in it, so each bot's actor is checked against the game's own
-// lookup before anything else reads or drives it
-static void DropLostActors(DWORD now)
-{
-    for (int i = 0; i < MAX_ROSTER; i++)
-    {
-        RosterBot& b = g_roster[i];
-        if (b.used && b.actor && FindActorById(b.lo, 0) != b.actor) LoseActor(i, now);
-    }
-    auto owned = [](void* actor)
-    {
-        for (int i = 0; i < MAX_ROSTER; i++) if (g_roster[i].used && g_roster[i].actor == actor) return true;
-        return false;
-    };
-    for (int k = 0; k < MAX_BOTS; k++) if (g_bots[k] && !owned(g_bots[k])) g_bots[k] = 0;
-    for (int k = 0; k < MAX_PENDING; k++) if (g_pending[k].actor && !owned(g_pending[k].actor)) g_pending[k].actor = 0;
-}
 
 static void S4CALL OnTick(void* local)
 {
     DWORD now = GetTickCount();
+    ApplyRosterQueue();
     DropLostActors(now);
     g_local = local;
     DrainSync(now);
@@ -7618,6 +6345,14 @@ static void S4CALL OnTick(void* local)
     f8 = d8;
     TimeLocalRespawn(local);
     int round = api->RoundState();
+    // Clear side table on a new match (old owners would make enemies allies)
+    static int lastRound = -1;
+    if (round == S4_ROUND_PLAYING && lastRound != S4_ROUND_PLAYING)
+    {
+        g_sideCount = 0;
+        memset(g_sideOwners, 0, sizeof(g_sideOwners));
+    }
+    lastRound = round;
     if (round != S4_ROUND_PLAYING) g_halftime = g_roundBreak = g_roundReset = g_breakIn = g_resultIn = false;
     if (g_roundBreak && Due(GetTickCount(), g_roundBreakEnd)) StartNextRound("wait over");
     if (g_roundReset)
@@ -7660,7 +6395,7 @@ static void S4CALL OnTick(void* local)
         // Waiting room actors are taken out and the match gets fresh ones at the map spawns
         if (fromLobby) { fromLobby = false; ResetRosterBots(); }
         UpdateRosterBots(local, false);
-        memset(g_wander, 0, sizeof(g_wander));
+        ClearWander();
     }
     else if (round >= 0 && round != S4_ROUND_PLAYING && round != S4_ROUND_RESULT)
     {
@@ -7763,15 +6498,10 @@ S4_PLUGIN_EXPORT int32_t S4CALL S4Plugin_Register(const S4PluginApi* a)
     if (!a || a->version < 5 || a->size < offsetof(S4PluginApi, RegisterBriefingBlock)) return 0;
     api = a;
     InitializeCriticalSection(&g_rxLock);
+    InitializeCriticalSection(&g_rosterLock);
 
-    for (int i = 0; i < 0x40; i++) g_vtable[i] = (void*)&AreaNop;
-    g_vtable[0x2C / 4] = (void*)&AreaPos;
-    g_vtable[0x30 / 4] = (void*)&AreaRot;
-
-    CreateActor = (CreateActorFn)ADDR_CREATE_ACTOR;
-    if (!api->HookFunction((void*)ADDR_FIND_AREA, (void*)&HookFindArea, (void**)&OrigFindArea)) { BOT_LOG("FindArea hook failed"); return 0; }
-    if (!api->HookFunction((void*)ADDR_REGISTER_ACTOR, (void*)&HookRegisterActor, (void**)&OrigRegisterActor)) { BOT_LOG("RegisterActor hook failed"); return 0; }
-    if (!api->HookFunction((void*)ADDR_ROSTER_HANDLER, (void*)&HookRoster, (void**)&OrigRoster)) { BOT_LOG("roster hook failed"); return 0; }
+    if (!RegisterSpawn()) return 0;
+    if (!RegisterRoster()) return 0;
     if (!api->HookFunction((void*)0xACB360, (void*)&HookSubstate, (void**)&OrigSubstate)) BOT_LOG("substate hook failed, no half time handling");
     if (!api->HookFunction((void*)0xACAFC0, (void*)&HookEvent, (void**)&OrigEvent)) BOT_LOG("event hook failed, no round break handling");
     if (!api->HookFunction((void*)0xACB550, (void*)&HookSlaughterer, (void**)&OrigSlaughterer)) BOT_LOG("slaughterer hook failed");

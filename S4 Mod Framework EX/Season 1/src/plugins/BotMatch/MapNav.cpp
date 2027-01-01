@@ -11,7 +11,8 @@
 #include "Blasts.h"
 
 static void (*g_log)(const char*);
-static std::string g_dir;           // <plugins>\BotMatch\navmesh\
+static std::string g_dir;           // <plugins>\BotMatch\navmesh (dir)
+static std::string g_altDir;        // %LOCALAPPDATA%\S4ModEX\BotMatch\navmesh (Defender-friendly fallback)
 
 typedef std::vector<std::vector<Vec3>> Pivots;
 
@@ -20,8 +21,13 @@ static unsigned g_generation;
 static std::vector<std::string> g_scenes;
 static NavMesh* g_current;
 static NavMesh* g_ready;
+static Vec3 g_net[3];          // goal centres, 1 = alpha, 2 = beta
+static bool g_netSet[3];
+// Keep the old mesh/sight one promotion longer: callers cache the pointer for the frame
+static NavMesh* g_retired;
 static Sight* g_currentSight;
 static Sight* g_readySight;
+static Sight* g_retiredSight;
 static Pivots g_currentPivots;
 static Pivots g_readyPivots;
 
@@ -92,7 +98,7 @@ static NavBox ToNavBox(const ScnBox& b)
 
 // Jump pads launch along their power box's z row, as strong as that box's z size; a steered pad only lifts.
 // Limited areas kill every team but the one their name starts with.
-static void AddBoxes(NavMesh& mesh, const std::vector<ScnBox>& boxes, const Sight* sight)
+static void AddBoxes(NavMesh& mesh, const std::vector<ScnBox>& boxes, const Sight* sight, const std::vector<Tri>& wires)
 {
     std::vector<NavPad> pads;
     std::vector<NavArea> areas;
@@ -132,6 +138,8 @@ static void AddBoxes(NavMesh& mesh, const std::vector<ScnBox>& boxes, const Sigh
     Log("wall jumps: %d added in %u ms", wallJumps, (unsigned)(GetTickCount() - wt));
     // Areas first so no launch counts as landing where every team dies
     mesh.SetAreas(areas);
+    // Electric wires kill on touch, they are not just an area box
+    mesh.SetHazards(wires, 120.0f);
     int edges = mesh.EdgeCount();
     mesh.AddPads(pads, sight);
     if (!pads.empty()) Log("jump pads: %d of %u pads lead somewhere, %d launches", mesh.PadCount(), (unsigned)pads.size(), mesh.EdgeCount() - edges);
@@ -163,9 +171,10 @@ static void Build(std::vector<std::string> scenes, unsigned generation)
     char hex[16];
     sprintf(hex, "_%08x", (unsigned)Fnv(14695981039346656037ULL, key.data(), key.size()) ^ (unsigned)stamp);
     std::string file = g_dir + key + hex + ".nav";
+    std::string alt = g_altDir.empty() ? file : g_altDir + key + hex + ".nav";
 
     DWORD t0 = GetTickCount();
-    std::vector<Tri> tris, blasts, shots;
+    std::vector<Tri> tris, blasts, shots, wires;
     std::vector<int> blastMesh;
     std::vector<ScnBox> boxes;
     Pivots pivots;
@@ -173,10 +182,20 @@ static void Build(std::vector<std::string> scenes, unsigned generation)
     {
         std::vector<uint8_t> data;
         if (!VfsRead(s.c_str(), data)) { Log("navmesh: %s not found", s.c_str()); continue; }
-        size_t before = tris.size(), blastBefore = blasts.size(), shotBefore = shots.size();
-        bool whole = ScnLoadCollision(data.data(), data.size(), tris, &blasts, &shots, &blastMesh, &pivots, &boxes);
-        Log("navmesh: %s: %u collision, %u destructible, %u shot-only triangles%s", s.c_str(), (unsigned)(tris.size() - before),
-            (unsigned)(blasts.size() - blastBefore), (unsigned)(shots.size() - shotBefore), whole ? "" : " (parse stopped early)");
+        size_t before = tris.size(), blastBefore = blasts.size(), shotBefore = shots.size(), wireBefore = wires.size();
+        bool whole = ScnLoadCollision(data.data(), data.size(), tris, &blasts, &shots, &blastMesh, &pivots, &boxes, &wires);
+        Log("navmesh: %s: %u collision, %u destructible, %u shot-only, %u wire triangles%s", s.c_str(), (unsigned)(tris.size() - before),
+            (unsigned)(blasts.size() - blastBefore), (unsigned)(shots.size() - shotBefore), (unsigned)(wires.size() - wireBefore),
+            whole ? "" : " (parse stopped early)");
+    }
+    // Goal centres for Touchdown: the net boxes, team 1 = alpha, 2 = beta
+    Vec3 nets[3] = {};
+    bool netSet[3] = {};
+    for (const ScnBox& b : boxes)
+    {
+        std::string nm = Lower(b.name.c_str());
+        int team = nm.find("alpha_net") != std::string::npos ? 1 : nm.find("beta_net") != std::string::npos ? 2 : 0;
+        if (team && !netSet[team]) { nets[team] = b.center; netSet[team] = true; }
     }
 
     // Sight is blocked by everything that stops a shot: walls, floors, destructible objects and shot-only meshes
@@ -188,7 +207,9 @@ static void Build(std::vector<std::string> scenes, unsigned generation)
     Log("sight: %d triangles", sight->TriCount());
 
     NavMesh* mesh = new NavMesh;
-    if (mesh->Load(file.c_str(), stamp))
+    bool loaded = mesh->Load(file.c_str(), stamp);
+    if (!loaded && alt != file) loaded = mesh->Load(alt.c_str(), stamp);
+    if (loaded)
         Log("navmesh: loaded %s (%d nodes, %d edges)", file.c_str(), mesh->NodeCount(), mesh->EdgeCount());
     else if (!mesh->Build(tris, blasts, &blastMesh))
     {
@@ -199,7 +220,13 @@ static void Build(std::vector<std::string> scenes, unsigned generation)
     else
     {
         Log("navmesh: built %s in %u ms (%d nodes, %d edges)", key.c_str(), (unsigned)(GetTickCount() - t0), mesh->NodeCount(), mesh->EdgeCount());
-        if (!mesh->Save(file.c_str(), stamp)) Log("navmesh: could not write %s", file.c_str());
+        if (!mesh->Save(file.c_str(), stamp))
+        {
+            if (alt == file || !mesh->Save(alt.c_str(), stamp))
+                Log("navmesh: could not write %s or %s", file.c_str(), alt.c_str());
+            else
+                Log("navmesh: wrote %s (the plugin folder is not writable)", alt.c_str());
+        }
     }
     if (mesh)
     {
@@ -208,7 +235,7 @@ static void Build(std::vector<std::string> scenes, unsigned generation)
         std::vector<Tri> bodySolid(tris);
         bodySolid.insert(bodySolid.end(), blasts.begin(), blasts.end());
         body.Build(bodySolid);
-        AddBoxes(*mesh, boxes, &body);
+        AddBoxes(*mesh, boxes, &body, wires);
     }
 
     std::lock_guard<std::mutex> l(g_lock);
@@ -216,6 +243,7 @@ static void Build(std::vector<std::string> scenes, unsigned generation)
     if (mesh) { delete g_ready; g_ready = mesh; g_readyPivots.swap(pivots); }
     delete g_readySight;
     g_readySight = sight;
+    for (int t = 1; t <= 2; t++) { g_net[t] = nets[t]; g_netSet[t] = netSet[t]; }
 }
 
 void MapNavInit(const char* pluginDir, void (*log)(const char* text))
@@ -225,6 +253,18 @@ void MapNavInit(const char* pluginDir, void (*log)(const char* text))
     CreateDirectoryA(base.c_str(), NULL);
     g_dir = base + "navmesh\\";
     CreateDirectoryA(g_dir.c_str(), NULL);
+    // Defender may block writes under Documents; fall back to a cache in LOCALAPPDATA
+    char local[MAX_PATH];
+    if (GetEnvironmentVariableA("LOCALAPPDATA", local, MAX_PATH))
+    {
+        std::string alt = std::string(local) + "\\S4ModEX";
+        CreateDirectoryA(alt.c_str(), NULL);
+        alt += "\\BotMatch";
+        CreateDirectoryA(alt.c_str(), NULL);
+        alt += "\\navmesh";
+        CreateDirectoryA(alt.c_str(), NULL);
+        g_altDir = alt + "\\";
+    }
 }
 
 void MapNavBegin()
@@ -232,12 +272,13 @@ void MapNavBegin()
     std::lock_guard<std::mutex> l(g_lock);
     g_generation++;
     g_scenes.clear();
-    delete g_current; g_current = 0;
+    delete g_retired; g_retired = g_current; g_current = 0;
     delete g_ready; g_ready = 0;
-    delete g_currentSight; g_currentSight = 0;
+    delete g_retiredSight; g_retiredSight = g_currentSight; g_currentSight = 0;
     delete g_readySight; g_readySight = 0;
     g_currentPivots.clear();
     g_readyPivots.clear();
+    for (int t = 1; t <= 2; t++) g_netSet[t] = false;
 }
 
 void MapNavAddScene(const char* path)
@@ -265,21 +306,22 @@ const NavMesh* MapNavGet()
     std::lock_guard<std::mutex> l(g_lock);
     if (g_ready)
     {
-        delete g_current; g_current = g_ready; g_ready = 0;
+        delete g_retired; g_retired = g_current;
+        g_current = g_ready; g_ready = 0;
         g_currentPivots.swap(g_readyPivots);
         g_readyPivots.clear();
         g_broken.assign(g_currentPivots.size(), 0);
         g_blastCheck = 0;
         g_blastLogged = false;
     }
-    if (g_readySight) { delete g_currentSight; g_currentSight = g_readySight; g_readySight = 0; }
+    if (g_readySight) { delete g_retiredSight; g_retiredSight = g_currentSight; g_currentSight = g_readySight; g_readySight = 0; }
     return g_current;
 }
 
 void MapNavUpdateBlasts(uint32_t now)
 {
     // A part of a breakable object sits on its mesh's node or one of the node's parents
-    const float NEAR_PART = 5.0f;
+    const float NEAR_PART = 15.0f;
     if (!g_current || g_currentPivots.empty()) return;
     if (g_blastCheck && now - g_blastCheck < 250) return;
     g_blastCheck = now;
@@ -328,4 +370,12 @@ const Sight* MapSightGet()
 {
     std::lock_guard<std::mutex> l(g_lock);
     return g_currentSight;
+}
+
+bool MapNavNet(int team, Vec3& out)
+{
+    std::lock_guard<std::mutex> l(g_lock);
+    if (team < 1 || team > 2 || !g_netSet[team]) return false;
+    out = g_net[team];
+    return true;
 }

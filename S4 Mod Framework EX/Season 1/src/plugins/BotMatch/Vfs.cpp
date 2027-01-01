@@ -17,6 +17,7 @@ static const uint8_t KEY32[32] = {
 struct Entry { uint64_t crc; uint32_t size; };
 static std::unordered_map<std::string, Entry> g_index;
 static std::string g_dir;
+static bool g_disk;   // extracted client (no resource.s4hd)
 
 static uint8_t ror1(uint8_t b) { return (uint8_t)((b >> 1) | (b << 7)); }
 
@@ -170,12 +171,55 @@ static std::string Normalize(const char* path)
     return s;
 }
 
+// Path of a file the game kept on disk instead of in the archive
+static bool DiskPath(const char* path, std::string& out)
+{
+    std::string p = path ? path : "";
+    for (char& c : p) if (c == '/') c = '\\';
+    if (p.empty()) return false;
+    if (!(p.size() >= 2 && p[1] == ':'))
+    {
+        while (!p.empty() && p[0] == '\\') p.erase(0, 1);
+        // Installs use <game>\, <game>\resources\ or <game>\resources\resources\
+        const char* roots[] = { "", "resources\\", "resources\\resources\\" };
+        for (const char* root : roots)
+        {
+            std::string candidate = g_dir + "\\" + root + p;
+            if (GetFileAttributesA(candidate.c_str()) != INVALID_FILE_ATTRIBUTES) { out = candidate; return true; }
+        }
+        p = g_dir + "\\" + p;
+    }
+    out = p;
+    return true;
+}
+
+// Cache key for a loose file: size plus the start of its contents
+static uint64_t DiskStamp(const std::string& path)
+{
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return 0;
+    uint8_t buf[4096];
+    size_t n = fread(buf, 1, sizeof(buf), f);
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    fclose(f);
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < n; i++) { h ^= buf[i]; h *= 1099511628211ULL; }
+    return h ^ ((uint64_t)(size > 0 ? size : 0) << 32);
+}
+
 bool VfsOpen(const char* gameDir)
 {
     g_dir = gameDir;
     g_index.clear();
+    g_disk = false;
     std::vector<uint8_t> d;
-    if (!ReadWholeFile(g_dir + "\\resource.s4hd", d) || d.size() < 16) return false;
+    if (!ReadWholeFile(g_dir + "\\resource.s4hd", d) || d.size() < 16)
+    {
+        // No archive: files sit under <game dir>\resources
+        g_disk = true;
+        return true;
+    }
 
     uint32_t s = (uint32_t)(((d.size() - 8) / 4) ^ 0xCD4802EF);
     size_t base = (s % 10) * 40 + (s % 2) * 400;
@@ -214,13 +258,19 @@ bool VfsOpen(const char* gameDir)
 uint64_t VfsStamp(const char* path)
 {
     auto it = g_index.find(Normalize(path));
-    return it == g_index.end() ? 0 : it->second.crc ^ ((uint64_t)it->second.size << 32);
+    if (it != g_index.end()) return it->second.crc ^ ((uint64_t)it->second.size << 32);
+    std::string p;
+    return g_disk && DiskPath(path, p) ? DiskStamp(p) : 0;
 }
 
 bool VfsRead(const char* path, std::vector<uint8_t>& out)
 {
     auto it = g_index.find(Normalize(path));
-    if (it == g_index.end()) return false;
+    if (it == g_index.end())
+    {
+        std::string p;
+        return g_disk && DiskPath(path, p) && ReadWholeFile(p, out);
+    }
     const Entry& e = it->second;
 
     char name[32];

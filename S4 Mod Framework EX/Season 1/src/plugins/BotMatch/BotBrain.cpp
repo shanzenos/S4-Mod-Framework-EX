@@ -96,7 +96,8 @@ static int SpawnNode(const NavMesh* mesh, const Vec3& p)
     for (int i = 0; i < mesh->NodeCount(); i++)
     {
         const Vec3& v = mesh->Node(i);
-        if (Flat(v, p) > SNAP_RANGE || v.y > p.y + 300.0f || v.y < p.y - 1000.0f) continue;
+        // High spawns (towers, rooftops): search down and take the highest floor node below
+        if (Flat(v, p) > SNAP_RANGE || v.y > p.y + 300.0f || v.y < p.y - 5000.0f) continue;
         if (best < 0 || v.y > mesh->Node(best).y) best = i;
     }
     return best;
@@ -175,6 +176,12 @@ int BrainSetMap(const NavMesh* mesh, const Vec3* spawns, int count, int* open)
             ok = b != a && reach[a][g_pois[b].node] && reach[b][g_pois[a].node];
         g_pois[a].open = ok;
         opened += ok;
+    }
+    // Disconnected areas stay usable; unreachable ones get blocked per bot (better than roaming)
+    if (!opened && g_poiCount)
+    {
+        for (int a = 0; a < g_poiCount; a++) g_pois[a].open = true;
+        opened = g_poiCount;
     }
     if (open) *open = opened;
 
@@ -494,7 +501,14 @@ bool BrainGoal(BrainState& b, const NavMesh* mesh, const Vec3& pos, const BrainO
         float d = Flat(p.pos, pos);
         float travel[2] = { p.pos.x - pos.x, p.pos.z - pos.z };
         bool same = hadGoal && b.hasGoal && Same(b.goal, before);
-        if (same && unreachable)
+        if (mesh->Down(p.node))
+        {
+            // Broken floor under the area: skip it like an unreachable one
+            b.blocked[b.poi] = now + BLOCK_MS;
+            if (!b.blocked[b.poi]) b.blocked[b.poi] = 1;
+            Choose(b, pos, o, count, now, "spawn area broken");
+        }
+        else if (same && unreachable)
         {
             b.blocked[b.poi] = now + BLOCK_MS;
             if (!b.blocked[b.poi]) b.blocked[b.poi] = 1;

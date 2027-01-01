@@ -19,3 +19,6 @@ void MapNavUpdateBlasts(uint32_t now);
 
 // The current map's sight grid, taken over together with the mesh by MapNavGet. Game thread only.
 const Sight* MapSightGet();
+
+// Team's *_net centre (1 = alpha, 2 = beta); false when absent
+bool MapNavNet(int team, Vec3& out);

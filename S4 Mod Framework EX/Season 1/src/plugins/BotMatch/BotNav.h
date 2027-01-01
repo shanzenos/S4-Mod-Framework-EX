@@ -86,6 +86,12 @@ struct NavSteer
 // The caller started the wall jump a step asked for
 void NavWallJumped(BotNavState& st, uint32_t now);
 
+// Clears shared stuck edges (new half)
+void NavForgetFailures();
+
+// Remembers a map-death spot (wire, pit) so paths avoid it; call on non-fight deaths
+void NavNoteDanger(const Vec3& pos, uint32_t now);
+
 // A straight walk between two foot positions passes no map collision at the body's middle or shoulders
 bool NavClear(const Vec3& a, const Vec3& b);
 

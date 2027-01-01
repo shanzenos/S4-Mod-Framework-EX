@@ -209,6 +209,18 @@ static void PickSide(BotNavState& st, const Vec3& foot, const float* want)
     st.sideDir[1] = back ? -want[2] : 0.0f;
 }
 
+// Map-death spots (wire, pit): avoid nearby edges for a while so bots don't repeat them
+struct DangerSpot { Vec3 pos; uint32_t until; };
+static const int MAX_DANGER = 32;
+static const uint32_t DANGER_MS = 60000;
+static DangerSpot g_danger[MAX_DANGER];
+static int g_dangerNext;
+
+void NavNoteDanger(const Vec3& pos, uint32_t now)
+{
+    g_danger[g_dangerNext++ % MAX_DANGER] = { pos, now + DANGER_MS };
+}
+
 // Stretches bots keep getting held up on, shared by all bots on the current map
 struct SharedEdge { uint64_t key; int fails; uint32_t lastFail, until; };
 static std::vector<SharedEdge> g_shared;
@@ -226,6 +238,11 @@ static void SharedFor(const NavMesh* mesh)
 
 static bool SharedOut(const SharedEdge& e, uint32_t now) { return e.until && !Elapsed(now, e.until); }
 
+void NavForgetFailures()
+{
+    g_shared.clear();
+}
+
 static void MakePath(BotNavState& st, const NavMesh* mesh, const Vec3& foot, const Vec3& goalFoot, uint32_t now)
 {
     st.repathDue = false;
@@ -236,11 +253,25 @@ static void MakePath(BotNavState& st, const NavMesh* mesh, const Vec3& foot, con
     std::vector<uint64_t> avoid = st.avoid;
     for (const SharedEdge& e : g_shared)
         if (SharedOut(e, now)) avoid.push_back(e.key);
+    // Avoid a few edges around map-death spots; keep the list short for FindPath
+    int dangerEdges = 0;
+    for (const DangerSpot& d : g_danger)
+    {
+        if (!d.until || Elapsed(now, d.until) || dangerEdges >= 16) continue;
+        int node = mesh->Nearest(d.pos);
+        if (node < 0) continue;
+        int c;
+        const NavEdge* e = mesh->EdgesOf(node, c);
+        for (int k = 0; k < c && dangerEdges < 16; k++, dangerEdges++)
+            avoid.push_back(((uint64_t)(uint32_t)node << 32) | (uint32_t)e[k].to);
+    }
     // Now and then a route passes up a jump pad it could take, unless the pad is the only way on
     uint32_t roll = (now ^ (uint32_t)(uintptr_t)&st) * 2654435761u;
     float padWeight = (roll >> 16) % 100 < PAD_SKIP_CHANCE ? PAD_SKIP_WEIGHT : NAV_PAD_WEIGHT;
+    // Per-bot route bias for the whole match: spreads bots out without repath hesitation
+    uint32_t variety = (uint32_t)(uintptr_t)&st * 2654435761u;
     if (!mesh->FindPath(foot, goalFoot, st.path, &st.goalNode, &avoid, &st.complete, MapSightGet(), st.team, st.wallJumps,
-                        padWeight))
+                        padWeight, variety))
     {
         st.path.clear();
         st.checkAt = now + FAIL_RETRY_MS;
@@ -472,6 +503,20 @@ static NavSteer Step(BotNavState& st, const NavMesh* mesh, const Vec3& pos, cons
         }
     }
     if (st.path.empty()) return s;
+
+    // Waypoint far above with no climb edge: repath instead of running at the wall
+    if (st.next < st.path.size())
+    {
+        const NavPoint& np = st.path[st.next];
+        if (np.pos.y - foot.y > 300.0f && np.type != NAV_JUMP && np.type != NAV_PAD && np.type != NAV_WALLJUMP)
+        {
+            if (st.next > 0 && st.avoid.size() < 16)
+                st.avoid.push_back(((uint64_t)(uint32_t)st.path[st.next - 1].node << 32) | (uint32_t)np.node);
+            st.path.clear();
+            st.repathDue = true;
+            return s;
+        }
+    }
 
     // Launched by the jump pad the path runs over: on the pad, or already well above the floor beside it
     for (size_t i = st.next; i < st.path.size() && i <= st.next + 1; i++)

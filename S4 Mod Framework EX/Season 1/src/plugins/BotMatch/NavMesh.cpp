@@ -9,12 +9,18 @@
 #include "NavMesh.h"
 #include "Sight.h"
 
-// Tunables, in game units
-static const float CELL_SIZE      = 200.0f;   // node spacing
+// Tunables in game units; NAV_CELL_SIZE / NAV_WALL_RADIUS overridable for NavTest variants
+#ifndef NAV_CELL_SIZE
+#define NAV_CELL_SIZE 150.0f
+#endif
+#ifndef NAV_WALL_RADIUS
+#define NAV_WALL_RADIUS 60.0f
+#endif
+static const float CELL_SIZE      = NAV_CELL_SIZE;   // node spacing
 static const float WALKABLE_NY    = 0.62f;    // steepest walkable slope (about 52 degrees, stair ramps)
 static const float HEAD_MIN       = 30.0f;    // headroom needed above a node
 static const float HEAD_MAX       = 250.0f;
-static const float WALL_RADIUS    = 60.0f;    // clearance to walls around a node
+static const float WALL_RADIUS    = NAV_WALL_RADIUS;    // clearance to walls around a node
 static const float KNEE_HEIGHT    = 50.0f;    // walls from this height up stop a walk, lower ones are stepped over
 static const float MAX_SLOPE      = 1.3f;     // rise over run of a walk edge
 static const float FLOOR_TOLERANCE = 75.0f;   // how far the floor may stray from a walk edge's line
@@ -290,7 +296,8 @@ static float JumpOffRun(float depth)
 }
 
 struct FileHeader { char magic[4]; uint32_t version; uint64_t stamp; uint32_t nodes, edges; };
-const uint32_t FILE_VERSION = 10;
+// Bump when builder constants change the graph; file names only carry the scene stamp
+const uint32_t FILE_VERSION = 13;
 
 // Crate and barrel tops are often smaller than the node spacing; each top without a node gets one at its middle
 void AddTopNodes(const std::vector<Tri>& tops, const Collision& col, const Collision& bcol, std::vector<Vec3>& nodes,
@@ -409,12 +416,22 @@ bool NavMesh::Build(const std::vector<Tri>& tris, const std::vector<Tri>& blasts
             float x = col.FloorMinX() + (i + 0.5f) * CELL_SIZE;
             float z = col.FloorMinZ() + (j + 0.5f) * CELL_SIZE;
             col.Floors(x, z, floors);
-            for (float y : floors)
+            // Ledges/stairs/doors can miss cell centres: try ±0.25 cell before dropping
+            static const float OFF[5][2] = { { 0, 0 }, { 0.25f, 0 }, { -0.25f, 0 }, { 0, 0.25f }, { 0, -0.25f } };
+            bool center = !floors.empty();
+            for (int o = 0; o < (center ? 1 : 5); o++)
             {
-                Vec3 p = { x, y, z };
-                if (!NodeIsClear(col, p)) continue;
-                grid[(size_t)j * w + i].push_back((int)nodes_.size());
-                nodes_.push_back(p);
+                float sx = x + OFF[o][0] * CELL_SIZE, sz = z + OFF[o][1] * CELL_SIZE;
+                if (o) col.Floors(sx, sz, floors);
+                for (float y : floors)
+                {
+                    Vec3 p = { sx, y, sz };
+                    if (!NodeIsClear(col, p)) continue;
+                    int gi = std::max(0, std::min(w - 1, (int)((sx - col.FloorMinX()) / CELL_SIZE)));
+                    int gj = std::max(0, std::min(h - 1, (int)((sz - col.FloorMinZ()) / CELL_SIZE)));
+                    grid[(size_t)gj * w + gi].push_back((int)nodes_.size());
+                    nodes_.push_back(p);
+                }
             }
         }
     AddTopNodes(blastTops, col, bcol, nodes_, grid, w, h);
@@ -464,6 +481,23 @@ bool NavMesh::Build(const std::vector<Tri>& tris, const std::vector<Tri>& blasts
                         }
                     }
 
+    // Jump arc must clear floors/ceilings (same gravity/lift as drop reach)
+    auto JumpArcClear = [&](const Collision& c, const Collision& bc, const Vec3& a, const Vec3& b)
+    {
+        float run = HorizontalDistance(a, b);
+        if (run < 1.0f) return true;
+        float tEnd = run / DROP_SPEED;
+        if (tEnd > 1.5f) tEnd = 1.5f;
+        float t = tEnd * 0.5f;
+        float x = (a.x + b.x) * 0.5f, z = (a.z + b.z) * 0.5f;
+        float y = a.y + DROP_LIFT * t - 0.5f * DROP_GRAVITY * t * t;
+        if (y < a.y + KNEE_HEIGHT) y = a.y + KNEE_HEIGHT;
+        // Only surfaces at the arc count; lower floors are flown over
+        if (c.HasSurfaceBetween(x, z, y - 15.0f, y + 15.0f)) return false;
+        if (bc.HasSurfaceBetween(x, z, y - 15.0f, y + 15.0f)) return false;
+        return true;
+    };
+
     // Jumps and drops start from nodes missing a walk neighbour, one target per compass sector.
     // Deep drops reach farther out, with a running jump off the edge.
     int reach = (int)(DROP_REACH / CELL_SIZE) + 1;
@@ -473,9 +507,10 @@ bool NavMesh::Build(const std::vector<Tri>& tris, const std::vector<Tri>& blasts
             {
                 if (adj[a].size() >= 8) continue;
                 const Vec3& pa = nodes_[a];
-                int best[8];
-                float bestScore[8];
-                for (int s = 0; s < 8; s++) { best[s] = -1; bestScore[s] = 1e30f; }
+                // Two jump targets per sector: one per direction misses floors/corridors
+                int best[8][2];
+                float bestScore[8][2];
+                for (int s = 0; s < 8; s++) { best[s][0] = best[s][1] = -1; bestScore[s][0] = bestScore[s][1] = 1e30f; }
                 for (int nj = std::max(0, j - reach); nj <= std::min(h - 1, j + reach); nj++)
                     for (int ni = std::max(0, i - reach); ni <= std::min(w - 1, i + reach); ni++)
                         for (int b : grid[(size_t)nj * w + ni])
@@ -490,7 +525,7 @@ bool NavMesh::Build(const std::vector<Tri>& tris, const std::vector<Tri>& blasts
                             if (linked) continue;
                             int sector = ((int)floorf(atan2f(pb.z - pa.z, pb.x - pa.x) / 0.7853982f + 8.5f)) & 7;
                             float score = run + fabsf(dy) * 0.5f;
-                            if (score >= bestScore[sector] || inBlast[b]) continue;
+                            if (score >= bestScore[sector][1] || inBlast[b]) continue;
                             if (drop)
                             {
                                 // Out over the edge at the upper level, then straight down with nothing in between
@@ -503,21 +538,34 @@ bool NavMesh::Build(const std::vector<Tri>& tris, const std::vector<Tri>& blasts
                             {
                                 if (col.Blocked({ pa.x, pa.y + 200, pa.z }, { pb.x, pb.y + 200, pb.z })) continue;
                                 if (bcol.Blocked({ pa.x, pa.y + 200, pa.z }, { pb.x, pb.y + 200, pb.z })) continue;
+                                // Climbs: arc must not cross a floor or ceiling
+                                if (dy > 200.0f && !JumpArcClear(col, bcol, pa, pb)) continue;
                             }
-                            best[sector] = b;
-                            bestScore[sector] = score;
+                            if (score < bestScore[sector][0])
+                            {
+                                best[sector][1] = best[sector][0];
+                                bestScore[sector][1] = bestScore[sector][0];
+                                best[sector][0] = b;
+                                bestScore[sector][0] = score;
+                            }
+                            else
+                            {
+                                best[sector][1] = b;
+                                bestScore[sector][1] = score;
+                            }
                         }
                 for (int s = 0; s < 8; s++)
-                {
-                    if (best[s] < 0) continue;
-                    // A low wall along the edge is jumped over on the way down, and so is a gap too wide to step off into
-                    const Vec3& pb = nodes_[best[s]];
-                    bool drop = pb.y - pa.y < -FALL_MIN_DROP;
-                    bool lip = drop && (col.Blocked({ pa.x, pa.y + KNEE_HEIGHT, pa.z }, { pb.x, pa.y + KNEE_HEIGHT, pb.z }) ||
-                                        bcol.Blocked({ pa.x, pa.y + KNEE_HEIGHT, pa.z }, { pb.x, pa.y + KNEE_HEIGHT, pb.z }));
-                    NavEdgeType type = drop && !lip && HorizontalDistance(pa, pb) <= JUMP_REACH ? NAV_FALL : NAV_JUMP;
-                    adj[a].push_back({ best[s], EdgeCost(pa, pb, type), type, {} });
-                }
+                    for (int k = 0; k < 2; k++)
+                    {
+                        if (best[s][k] < 0) continue;
+                        // A low wall along the edge is jumped over on the way down, and so is a gap too wide to step off into
+                        const Vec3& pb = nodes_[best[s][k]];
+                        bool drop = pb.y - pa.y < -FALL_MIN_DROP;
+                        bool lip = drop && (col.Blocked({ pa.x, pa.y + KNEE_HEIGHT, pa.z }, { pb.x, pa.y + KNEE_HEIGHT, pb.z }) ||
+                                            bcol.Blocked({ pa.x, pa.y + KNEE_HEIGHT, pa.z }, { pb.x, pa.y + KNEE_HEIGHT, pb.z }));
+                        NavEdgeType type = drop && !lip && HorizontalDistance(pa, pb) <= JUMP_REACH ? NAV_FALL : NAV_JUMP;
+                        adj[a].push_back({ best[s][k], EdgeCost(pa, pb, type), type, {} });
+                    }
             }
 
     first_.push_back(0);
@@ -564,6 +612,13 @@ bool NavMesh::Load(const char* path, uint64_t stamp)
              fread(blast_.data(), 4, hd.nodes, f) == hd.nodes;
     }
     fclose(f);
+    // Reject truncated/corrupt caches (every edge must point at a valid node)
+    if (ok)
+    {
+        ok = first_[0] == 0;
+        for (uint32_t i = 0; ok && i < hd.nodes; i++) ok = first_[i] <= first_[i + 1];
+        for (uint32_t i = 0; ok && i < hd.edges; i++) ok = edges_[i].to >= 0 && edges_[i].to < (int32_t)hd.nodes;
+    }
     if (!ok) { nodes_.clear(); first_.clear(); edges_.clear(); blast_.clear(); }
     return ok;
 }
@@ -627,7 +682,7 @@ static int TeamBit(int team)
 
 bool NavMesh::FindPath(const Vec3& from, const Vec3& to, std::vector<NavPoint>& out, int* goalNode,
                        const std::vector<uint64_t>* avoid, bool* complete, const Sight* sight, int team, bool wallJumps,
-                       float padWeight) const
+                       float padWeight, uint32_t variety) const
 {
     out.clear();
     if (complete) *complete = false;
@@ -673,7 +728,15 @@ bool NavMesh::FindPath(const Vec3& from, const Vec3& to, std::vector<NavPoint>& 
             if (Down(edge.to) && edge.to != goal) continue;
             if (team >= 0 && edge.to != goal && Deadly(edge.to, team)) continue;
             if (team >= 0 && ((edge.kills >> TeamBit(team)) & 1)) continue;
-            float c = cost[n] + (edge.type == NAV_PAD ? edge.cost * padWeight : edge.cost);
+            // Stable per-search cost nudge: keeps A* consistent, spreads equal routes
+            float ec = edge.cost;
+            if (variety)
+            {
+                uint32_t h = (uint32_t)e * 2654435761u ^ variety;
+                h ^= h >> 16; h *= 0x7feb352d; h ^= h >> 15;
+                ec *= 0.85f + 0.3f * (h & 0xFF) / 255.0f;
+            }
+            float c = cost[n] + (edge.type == NAV_PAD ? ec * padWeight : ec);
             if (c >= cost[edge.to]) continue;
             cost[edge.to] = c;
             prev[edge.to] = n;
@@ -924,7 +987,7 @@ static const float WJ_LAND_LOW  = 120.0f;    // how far out from the kick the la
 static const float WJ_LAND_HIGH = 450.0f;
 static const float WJ_AIM       = 0.64f;     // landing within about 50 degrees of straight out from the wall
 static const float WJ_COST      = 600.0f;
-static const float WJ_SAVING    = 800.0f;    // how much quicker than the way round it has to be
+static const float WJ_SAVING    = 400.0f;    // how much quicker than the way round it has to be
 static const int   WJ_PER_NODE  = 3;
 
 void WallJumpDir(int index, float& x, float& z)
@@ -1109,6 +1172,83 @@ void NavMesh::SetAreas(const std::vector<NavArea>& areas)
             }
         }
     }
+}
+
+// Squared distance from a point to a triangle (closest point on the triangle, Ericson)
+static float Dist2PointTri(const Vec3& p, const Tri& t)
+{
+    const Vec3 &a = t.a, &b = t.b, &c = t.c;
+    float abx = b.x - a.x, aby = b.y - a.y, abz = b.z - a.z;
+    float acx = c.x - a.x, acy = c.y - a.y, acz = c.z - a.z;
+    float apx = p.x - a.x, apy = p.y - a.y, apz = p.z - a.z;
+    float d1 = abx * apx + aby * apy + abz * apz;
+    float d2 = acx * apx + acy * apy + acz * apz;
+    float qx, qy, qz;
+    if (d1 <= 0 && d2 <= 0) { qx = a.x; qy = a.y; qz = a.z; }
+    else
+    {
+        float bpx = p.x - b.x, bpy = p.y - b.y, bpz = p.z - b.z;
+        float d3 = abx * bpx + aby * bpy + abz * bpz;
+        float d4 = acx * bpx + acy * bpy + acz * bpz;
+        if (d3 >= 0 && d4 <= d3) { qx = b.x; qy = b.y; qz = b.z; }
+        else
+        {
+            float vc = d1 * d4 - d3 * d2;
+            if (vc <= 0 && d1 >= 0 && d3 <= 0) { float v = d1 / (d1 - d3); qx = a.x + abx * v; qy = a.y + aby * v; qz = a.z + abz * v; }
+            else
+            {
+                float cpx = p.x - c.x, cpy = p.y - c.y, cpz = p.z - c.z;
+                float d5 = abx * cpx + aby * cpy + abz * cpz;
+                float d6 = acx * cpx + acy * cpy + acz * cpz;
+                if (d6 >= 0 && d5 <= d6) { qx = c.x; qy = c.y; qz = c.z; }
+                else
+                {
+                    float vb = d5 * d2 - d1 * d6;
+                    if (vb <= 0 && d2 >= 0 && d6 <= 0) { float w = d2 / (d2 - d6); qx = a.x + acx * w; qy = a.y + acy * w; qz = a.z + acz * w; }
+                    else
+                    {
+                        float va = d3 * d6 - d5 * d4;
+                        if (va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0)
+                        {
+                            float w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+                            qx = b.x + (c.x - b.x) * w; qy = b.y + (c.y - b.y) * w; qz = b.z + (c.z - b.z) * w;
+                        }
+                        else
+                        {
+                            float den = 1.0f / (va + vb + vc), v = vb * den, w = vc * den;
+                            qx = a.x + abx * v + acx * w; qy = a.y + aby * v + acy * w; qz = a.z + abz * v + acz * w;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    float dx = p.x - qx, dy = p.y - qy, dz = p.z - qz;
+    return dx * dx + dy * dy + dz * dz;
+}
+
+void NavMesh::SetHazards(const std::vector<Tri>& hazards, float radius)
+{
+    if (hazards.empty() || nodes_.empty()) return;
+    if (kills_.size() != nodes_.size()) kills_.assign(nodes_.size(), 0);
+    const float r2 = radius * radius;
+    for (size_t i = 0; i < nodes_.size(); i++)
+    {
+        const Vec3& p = nodes_[i];
+        for (const Tri& t : hazards)
+        {
+            float lo = std::min(t.a.x, std::min(t.b.x, t.c.x)) - radius, hi = std::max(t.a.x, std::max(t.b.x, t.c.x)) + radius;
+            if (p.x < lo || p.x > hi) continue;
+            lo = std::min(t.a.y, std::min(t.b.y, t.c.y)) - radius; hi = std::max(t.a.y, std::max(t.b.y, t.c.y)) + radius;
+            if (p.y < lo || p.y > hi) continue;
+            lo = std::min(t.a.z, std::min(t.b.z, t.c.z)) - radius; hi = std::max(t.a.z, std::max(t.b.z, t.c.z)) + radius;
+            if (p.z < lo || p.z > hi) continue;
+            if (Dist2PointTri(p, t) <= r2) { kills_[i] = 0xFF; break; }
+        }
+    }
+    for (size_t i = 0; i < nodes_.size(); i++)
+        if (kills_[i])
+            for (uint32_t k = first_[i]; k < first_[i + 1]; k++) edges_[k].kills = 0xFF;
 }
 
 bool NavMesh::Deadly(int node, int team) const

@@ -122,6 +122,9 @@ static bool IsColliderName(const std::string& name)
 
 static bool IsShotOnlyName(const std::string& name) { return Lower(name).compare(0, 10, "oct_weapon") == 0; }
 
+// Material index 25: weapon collider that also kills on touch
+static bool IsWireName(const std::string& name) { return Lower(name).compare(0, 15, "oct_weapon_wire") == 0; }
+
 // Row vector convention: result = a * b
 static void Multiply(const float* a, const float* b, float* out)
 {
@@ -209,7 +212,8 @@ static void BlastPivots(const Scene& scene, const Node& node, std::vector<Vec3>&
 }
 
 bool ScnLoadCollision(const uint8_t* data, size_t size, std::vector<Tri>& out, std::vector<Tri>* blasts, std::vector<Tri>* shots,
-                      std::vector<int>* blastMesh, std::vector<std::vector<Vec3>>* blastPivots, std::vector<ScnBox>* boxes)
+                      std::vector<int>* blastMesh, std::vector<std::vector<Vec3>>* blastPivots, std::vector<ScnBox>* boxes,
+                      std::vector<Tri>* wires)
 {
     Reader r(data, size);
     while (!r.bad && r.U32() != TAG_GROUP) {}
@@ -217,7 +221,7 @@ bool ScnLoadCollision(const uint8_t* data, size_t size, std::vector<Tri>& out, s
     r.p -= 4;
 
     Scene scene;
-    std::vector<size_t> collision, shotOnly;
+    std::vector<size_t> collision, shotOnly, wireOnly;
     int objects = 1;
     bool complete = true;
     for (int i = 0; i <= objects && !r.bad; i++)
@@ -243,10 +247,12 @@ bool ScnLoadCollision(const uint8_t* data, size_t size, std::vector<Tri>& out, s
         {
             bool keep = IsColliderName(node.name);
             bool shot = shots && IsShotOnlyName(node.name);
-            ReadMesh(r, version, node.mesh, keep || shot);
-            node.hasMesh = keep || shot;
+            bool wire = wires && IsWireName(node.name);
+            ReadMesh(r, version, node.mesh, keep || shot || wire);
+            node.hasMesh = keep || shot || wire;
             if (keep) collision.push_back(index);
             if (shot) shotOnly.push_back(index);
+            if (wire) wireOnly.push_back(index);
         }
         else if (tag == TAG_BONE)
         {
@@ -284,6 +290,7 @@ bool ScnLoadCollision(const uint8_t* data, size_t size, std::vector<Tri>& out, s
         }
     }
     for (size_t index : shotOnly) AppendMesh(scene, scene.nodes[index], *shots);
+    for (size_t index : wireOnly) AppendMesh(scene, scene.nodes[index], *wires);
     if (boxes)
         for (const Node& node : scene.nodes)
         {
