@@ -70,6 +70,7 @@ struct BotNavState
     Vec3 spinPos = { 0, 0, 0 };   // where that check started
     float spinTurn = 0.0f;     // radians turned since then
     bool spinDue = false;      // kept turning on one spot, the next step walks it away from there
+    bool spinNear = false;     // that spot was right by the goal or a waypoint, so it doesn't walk away
 };
 
 struct NavSteer

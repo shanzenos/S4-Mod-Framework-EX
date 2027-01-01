@@ -18,6 +18,7 @@ static const float REACH_HEIGHT  = 200.0f;   // goal height above the bot it can
 static const float UNDER_REACH   = 300.0f;   // how far beside an unreachable goal the bot still hits and jumps up at it
 static const float UNREACHABLE_MOVE = 400.0f; // how far an unreachable goal moves before it is routed again
 static const float GOAL_MOVE     = 150.0f;   // how far a reachable goal moves before it is routed again
+static const float GOAL_SWITCH   = 500.0f;   // how far a goal jumps before it is routed again at once
 static const uint32_t QUICK_MS   = 250;      // short check for running in place
 static const float QUICK_MOVE    = 15.0f;
 static const float AIM_AHEAD     = 120.0f;
@@ -57,8 +58,13 @@ static const float GOAL_NEAR     = 60.0f;    // this close to the goal itself co
 static const float GOAL_NEAR_HEIGHT = 100.0f; // within this height of it
 static const uint32_t SPIN_MS    = 2000;     // length of the turning check
 static const float SPIN_TURN     = 12.5f;    // radians turned within it that count as turning on the spot, about two full turns
-static const float SPIN_MOVE     = 150.0f;   // while staying this close to where it started
+static const float SPIN_MOVE     = 100.0f;   // while staying this close to where it started
 static const uint32_t SPIN_GAP_MS = 300;     // a longer break from moving along the path starts the check over
+static const float SPIN_STUCK_MOVE = 60.0f;  // staying this close over the whole check counts as stuck
+static const uint32_t SPIN_HOLD_MS = 800;    // fast turning only counts once it has stayed put this long
+static const float SPIN_STUCK_TURN = 4.7f;   // once it has turned this much, about three quarters of a turn
+static const float SPIN_NEAR_GOAL = 250.0f;  // turning on the spot this close to the goal counts as there, without stopping
+static const float SPIN_NEAR_WAYPOINT = 160.0f; // and this close to a waypoint on the way moves on past it
 
 static float Horizontal(const Vec3& a, const Vec3& b)
 {
@@ -490,6 +496,10 @@ static NavSteer Step(BotNavState& st, const NavMesh* mesh, const Vec3& pos, cons
     }
 
     if (repath) st.repathDue = true;
+    // A goal that jumped somewhere else, like the next roaming stretch, is routed right away rather than
+    // walking on along the old way for a moment
+    if (!st.path.empty() && (Horizontal(goalFoot, st.goalPos) > GOAL_SWITCH || fabsf(goalFoot.y - st.goalPos.y) > GOAL_SWITCH))
+        st.repathDue = true;
     if (st.repathDue || st.checkAt == 0 || Elapsed(now, st.checkAt))
     {
         st.checkAt = now + CHECK_MS;
@@ -666,21 +676,37 @@ static NavSteer Step(BotNavState& st, const NavMesh* mesh, const Vec3& pos, cons
     }
     else Face(s, foot, to);
 
-    // Turned round and round on one spot: right by the goal it counts as there, otherwise it walks away from the spot and routes anew
+    // Turned round and round on one spot: right by the goal it counts as there, circling a waypoint moves on past it,
+    // otherwise it walks away from the spot and routes anew
     if (st.spinDue)
     {
         st.spinDue = false;
-        s.spun = true;
-        if (st.next + 1 >= st.path.size() && Horizontal(foot, goalFoot) < ARRIVE_RADIUS)
+        bool spinNear = st.spinNear;
+        st.spinNear = false;
+        if (st.next + 1 >= st.path.size() && Horizontal(foot, goalFoot) < SPIN_NEAR_GOAL)
         {
             s.atGoal = true;
             return s;
         }
-        PickSide(st, foot, s.dir);
-        st.sideUntil = now + SIDE_MS;
-        st.escapeUntil = 0;
-        st.stuckCount = 0;
-        st.repathDue = true;
+        if (st.next + 1 < st.path.size() && Horizontal(foot, wp->pos) < SPIN_NEAR_WAYPOINT && wp->type == NAV_WALK)
+        {
+            st.next++;
+            st.nearAt = 0;
+            st.hoverAt = 0;
+            wp = &st.path[st.next];
+            Face(s, foot, wp->pos);
+        }
+        // Circled the goal it had until a moment ago, the way to the new one is already made
+        else if (spinNear) {}
+        else
+        {
+            s.spun = true;
+            PickSide(st, foot, s.dir);
+            st.sideUntil = now + SIDE_MS;
+            st.escapeUntil = 0;
+            st.stuckCount = 0;
+            st.repathDue = true;
+        }
     }
 
     // Held up against a wall: step aside into open space for a moment, and after a few tries
@@ -787,7 +813,15 @@ bool NavMoved(BotNavState& st, const float* dir, const Vec3& pos, uint32_t now)
     float len = sqrtf(dir[0] * dir[0] + dir[2] * dir[2]);
     if (!(len >= 0.01f)) return false;
     float x = dir[0] / len, z = dir[2] / len;
-    if (!st.spinLast || now - st.spinLast > SPIN_GAP_MS || now - st.spinAt > SPIN_MS || Horizontal(pos, st.spinPos) > SPIN_MOVE)
+    bool restart = !st.spinLast || now - st.spinLast > SPIN_GAP_MS || Horizontal(pos, st.spinPos) > SPIN_MOVE;
+    bool stuck = false;
+    if (!restart && now - st.spinAt > SPIN_MS)
+    {
+        // Slower turning still counts when it got practically nowhere the whole time
+        stuck = Horizontal(pos, st.spinPos) < SPIN_STUCK_MOVE && st.spinTurn >= SPIN_STUCK_TURN;
+        restart = !stuck;
+    }
+    if (restart)
     {
         st.spinAt = now;
         st.spinPos = pos;
@@ -801,12 +835,21 @@ bool NavMoved(BotNavState& st, const float* dir, const Vec3& pos, uint32_t now)
     st.spinDir[0] = x;
     st.spinDir[1] = z;
     st.spinLast = now ? now : 1;
-    if (st.spinTurn < SPIN_TURN) return false;
+    if (!stuck && (st.spinTurn < SPIN_TURN || now - st.spinAt < SPIN_HOLD_MS)) return false;
     st.spinAt = now;
     st.spinPos = pos;
     st.spinTurn = 0.0f;
     st.spinDue = true;
-    return true;
+    st.spinNear = false;
+    // Circling right by the goal or a waypoint on the way is settled on the next step without stopping
+    if (st.next < st.path.size())
+    {
+        bool last = st.next + 1 >= st.path.size();
+        const NavPoint& wp = st.path[st.next];
+        st.spinNear = last ? Horizontal(pos, st.goalPos) < SPIN_NEAR_GOAL
+                           : Horizontal(pos, wp.pos) < SPIN_NEAR_WAYPOINT && wp.type == NAV_WALK;
+    }
+    return !st.spinNear;
 }
 
 int NavPadAt(const NavMesh* mesh, const Vec3& pos)

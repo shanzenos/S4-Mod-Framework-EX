@@ -1425,37 +1425,106 @@ static void RememberSighting(int i, const Fighter* f, int seen, const float* pos
         slot->valid = true;
     }
     memcpy(slot->pos, pos, 12);
+    // Seen mid-jump: kept at the floor below, where teammates can walk to
+    const NavMesh* mesh = MapNavGet();
+    if (mesh && mesh->NodeCount() > 0)
+    {
+        int node = mesh->Nearest({ pos[0], pos[1], pos[2] });
+        if (node >= 0)
+        {
+            const Vec3& v = mesh->Node(node);
+            float dx = v.x - pos[0], dz = v.z - pos[2], dy = pos[1] - v.y;
+            if (dx * dx + dz * dz < 200.0f * 200.0f && dy > 0.0f && dy < 600.0f) slot->pos[1] = v.y;
+        }
+    }
     slot->vel[0] = vel[0];
     slot->vel[1] = vel[1];
     slot->seenAt = now;
 }
 
-// Last fresh team sighting to act on; false in FFA
-static bool SharedGoal(int i, const Fighter* f, DWORD now, bool ffa, Vec3& goal)
+// How far off a team sighting a bot holding a gun stops: long range guns keep their distance, others
+// stop a little short so a group heading there doesn't pile up on one spot
+static const float SIGHTING_SNIPE_KEEP = 1400.0f;
+static const float SIGHTING_GUN_KEEP = 350.0f;
+
+// Only teammates in the same part of the map go look: always considered up to NEAR, less likely and
+// fewer of them the further out, none past FAR
+static const float SIGHTING_NEAR = 600.0f;
+static const float SIGHTING_FAR = 1200.0f;
+static const float SIGHTING_HEIGHT = 500.0f;
+static const float SIGHTING_CHANCE_NEAR = 0.7f;
+static const float SIGHTING_CHANCE_FAR = 0.15f;
+static const int SIGHTING_MAX_FOLLOW = 2;
+static const float SIGHTING_SWITCH = 0.5f;   // another sighting must be this much nearer to turn off for it
+
+struct SightFollow { uint32_t lo; uint8_t team; DWORD at; uint32_t skipLo; DWORD skipUntil; };
+static SightFollow g_sightFollow[MAX_BOTS];
+
+static int SightFollowers(int i, uint32_t lo, uint8_t team, DWORD now)
 {
-    if (ffa) return false;
+    int count = 0;
+    for (int k = 0; k < MAX_BOTS; k++)
+        if (k != i && g_sightFollow[k].lo == lo && g_sightFollow[k].team == team && now - g_sightFollow[k].at < 1000)
+            count++;
+    return count;
+}
+
+// Last fresh team sighting to act on; false in FFA
+static bool SharedGoal(int i, const Fighter* f, DWORD now, bool ffa, float keep, Vec3& goal)
+{
+    if (ffa || i < 0 || i >= MAX_BOTS) return false;
+    SightFollow& sf = g_sightFollow[i];
+    uint8_t team = (uint8_t)f[i].key;
     const EnemyMemory* best = 0;
-    float bestScore = 1e30f;
+    const EnemyMemory* held = 0;
+    float bestScore = 1e30f, bestD = 0.0f, heldD = 0.0f;
     for (const EnemyMemory& m : g_enemyMemory)
     {
-        if (!m.valid || m.team != (uint8_t)f[i].key || now - m.seenAt > 5000) continue;
+        if (!m.valid || m.team != team || now - m.seenAt > 5000) continue;
         float dx = m.pos[0] - f[i].pos[0], dz = m.pos[2] - f[i].pos[2];
         float d = sqrtf(dx * dx + dz * dz);
-        if (d > 2500.0f || fabsf(m.pos[1] - f[i].pos[1]) > 800.0f) continue;
-        float score = d + (float)(now - m.seenAt) * 0.2f;
-        if (score < bestScore) { bestScore = score; best = &m; }
+        bool mine = sf.lo == m.lo && sf.team == team && now - sf.at < 1000;
+        // A bot already on its way keeps going a bit past the usual range
+        float reach = mine ? SIGHTING_FAR + 200.0f : SIGHTING_FAR;
+        if (d > reach || fabsf(m.pos[1] - f[i].pos[1]) > SIGHTING_HEIGHT) continue;
+        if (!mine && m.lo == sf.skipLo && !Due(now, sf.skipUntil)) continue;
+        if (mine) { held = &m; heldD = d; }
+        float score = d + (float)(now - m.seenAt) * 0.2f - (mine ? 400.0f : 0.0f);
+        if (score < bestScore) { bestScore = score; best = &m; bestD = d; }
     }
     if (!best) return false;
-    static uint32_t lastLo[MAX_BOTS];
-    static DWORD lastAt[MAX_BOTS];
-    if (best->lo != lastLo[i] || now - lastAt[i] > 2000)
+    // Keeps after the enemy it set out for, unless another turns up far closer, so it doesn't turn back and forth
+    if (held && best != held && bestD > heldD * SIGHTING_SWITCH) { best = held; bestD = heldD; }
+    bool joined = sf.lo == best->lo && sf.team == team && now - sf.at < 1000;
+    if (!joined)
     {
-        lastLo[i] = best->lo;
-        lastAt[i] = now;
-        BOT_LOG("bot %p follows the team sighting of %u at %.0f %.0f %.0f", f[i].actor, best->lo,
-                best->pos[0], best->pos[1], best->pos[2]);
+        float t = bestD <= SIGHTING_NEAR ? 0.0f : (bestD - SIGHTING_NEAR) / (SIGHTING_FAR - SIGHTING_NEAR);
+        int cap = SIGHTING_MAX_FOLLOW - (int)(t * SIGHTING_MAX_FOLLOW);
+        if (cap < 1) cap = 1;
+        float chance = SIGHTING_CHANCE_NEAR + (SIGHTING_CHANCE_FAR - SIGHTING_CHANCE_NEAR) * t;
+        if (SightFollowers(i, best->lo, team, now) >= cap || (float)(Rand() % 1000) >= chance * 1000.0f)
+        {
+            // Passed on this one; asks again a while later
+            sf.skipLo = best->lo;
+            sf.skipUntil = now + 3000 + Rand() % 2000;
+            return false;
+        }
+        BOT_LOG("bot %p follows the team sighting of %u at %.0f %.0f %.0f (%.0f away)", f[i].actor, best->lo,
+                best->pos[0], best->pos[1], best->pos[2], bestD);
     }
+    sf.lo = best->lo;
+    sf.team = team;
+    sf.at = now;
+    float ox = best->pos[0] - f[i].pos[0], oz = best->pos[2] - f[i].pos[2];
+    float od = sqrtf(ox * ox + oz * oz);
+    if (keep > 0.0f && od < keep + 150.0f) return false;
     const float lead = 0.4f;
+    if (keep > 0.0f)
+    {
+        float s = (od - keep) / od;
+        goal = { f[i].pos[0] + ox * s, best->pos[1], f[i].pos[2] + oz * s };
+        return true;
+    }
     goal = { best->pos[0] + best->vel[0] * lead, best->pos[1], best->pos[2] + best->vel[1] * lead };
     return true;
 }
@@ -3077,16 +3146,16 @@ static void SetupBrainMap(const NavMesh* mesh, DWORD now)
 // Running, cover, dodging and repositioning
 static const float SP_TOP = 110.0f;
 static const float RUN_START_SP = 1.0f;       // the game lets a run start with this much
-static const float RUN_WANT_SP = 22.0f;       // bots only start a run they can keep going a while
+static const float RUN_WANT_SP = 26.0f;       // bots only start a run they can keep going a while
 static const float CHASE_RUN_SP = 15.0f;      // closing in on someone to hit a short run is worth it
-static const float CHASE_RUN_ROOM = 220.0f;
+static const float CHASE_RUN_ROOM = 300.0f;
 static const float RUN_DRAIN_SP = 10.0f;      // per second of fast running
 static const float DODGE_SP = 20.0f;
 static const float WALL_JUMP_SP = 20.0f;
 static const float STUN_BREAK_SP = 90.0f;
-static const float RUN_ROOM = 260.0f;         // straight clear way ahead a fast run needs to start
-static const float RUN_ROOM_KEEP = 140.0f;    // a run ends when less is left, before the bend
-static const float JUMP_RUN_ROOM = 420.0f;
+static const float RUN_ROOM = 350.0f;         // straight clear way ahead a fast run needs to start
+static const float RUN_ROOM_KEEP = 180.0f;    // a run ends when less is left, before the bend
+static const float JUMP_RUN_ROOM = 520.0f;
 static const float DODGE_RANGE = 260.0f;
 static const float COVER_RANGE = 900.0f;
 static const float BERSERK_RANGE = 900.0f;    // going all in only starts with the enemy this close
@@ -5508,14 +5577,15 @@ static void DriveBots(void* local)
             // Touchdown objective beats roaming
             bool td = !chase && !escaping && TouchdownGoal(i, f, now, to);
             // Team sightings are worth investigating
-            bool share = !chase && !escaping && !td && SharedGoal(i, f, now, ffa, to);
+            int hs = HeldSlot(bot);
+            bool gunHeld = hs >= 0 && IsGun(g_kit[i].w[hs]);
+            float keep = !gunHeld ? 0.0f : Sniping(g_kit[i].w[hs]) ? SIGHTING_SNIPE_KEEP : SIGHTING_GUN_KEEP;
+            bool share = !chase && !escaping && !td && SharedGoal(i, f, now, ffa, keep, to);
             bool follow = !chase && !escaping && !td && !share && TeamFollow(i, bot, f, n, now, to, stay, followRun);
             bool walk = chase || td || share || (follow && !stay) || (!follow && !td && !share && !g_chaseMe && BrainGoalFor(i, f, n, ffa, mesh, now, to));
 
             // Answering a call for help it runs all the way
             bool helping = s.noiseGoal && g_teamPlay && !Due(now, g_team[i].helpUntil);
-            int hs = HeldSlot(bot);
-            bool gunHeld = hs >= 0 && IsGun(g_kit[i].w[hs]);
             UseSkill(i, bot, 1e9f, now, ok);
             if (ok && walk)
             {

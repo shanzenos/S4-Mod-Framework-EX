@@ -16,8 +16,13 @@ static const float POI_REACHED    = 150.0f;   // reaching a single spawn point
 static const float CROWD_CHECK    = 900.0f;   // distance at which a bot sees who stands in an area
 static const float CROWD_RADIUS   = 250.0f;
 static const uint32_t BLOCK_MS    = 60000;    // an area found out of reach is skipped this long
-static const float LEG_MIN        = 600.0f;   // path cost of a roaming stretch
-static const float LEG_MAX        = 1400.0f;
+static const float LEG_MIN        = 800.0f;   // path cost of a roaming stretch
+static const float LEG_MAX        = 2200.0f;
+static const int   DEAD_SAMPLES   = 96;       // walks grown across the map when finding the ways through it
+static const float DEAD_STROLL    = 450.0f;   // how far around a spot a way through may pass for it to lead anywhere
+static const float DEAD_FULL      = 0.05f;    // share of the busier ways' traffic below which a spot leads nowhere
+static const float DEAD_NONE      = 0.2f;     // share above which it is on a way through
+static const float DEAD_WEIGHT    = 1.2f;     // how much a roaming stretch ending where nothing lies beyond counts against it
 static const float LEDGE_GAP      = 800.0f;   // how much dearer than a stretch the way off a ledge must be to go over it
 static const int   LEG_POPS       = 5000;
 static const float LEG_REACHED    = 120.0f;
@@ -25,7 +30,7 @@ static const float TRAIL_RADIUS   = 450.0f;
 static const float HUNT_NEAR      = 1200.0f;  // a hunting bot this close to an enemy stops knowing where it is
 static const float HUMAN_PULL     = 0.6f;
 static const float SPREAD_RADIUS  = 600.0f;   // roaming stretches this close to a teammate or its goal count against
-static const float ENEMY_POI_PULL = 4.0f;     // team play: weight of an area only other teams spawn in
+static const float ENEMY_POI_PULL = 2.0f;     // team play: weight of an area only other teams spawn in
 static const float OWN_POI_PULL   = 0.25f;    // team play: weight of an area only the bot's own team spawns in
 
 static const float NEAR_GAIN     = 300.0f;   // an out-of-reach goal is only approached when this much closer
@@ -37,6 +42,8 @@ static Poi g_pois[BRAIN_MAX_POIS];
 static int g_poiCount, g_nearby;
 static std::vector<int> g_part;   // per node, which part of the map it belongs to: nodes that can walk to each other
 static int g_main = -1;           // the largest part
+static std::vector<float> g_reach; // per node, traffic of the busiest way through the map close by
+static float g_reachLo, g_reachHi;
 static float g_center[2], g_radius = 3000.0f;
 static float g_spread;    // 0 lets bots bunch up, 1 keeps them furthest apart
 static int g_team = -1;
@@ -188,6 +195,125 @@ static int SpawnNode(const NavMesh* mesh, const Vec3& p)
     return best;
 }
 
+static float EdgeCost(const NavEdge& e)
+{
+    return e.type == NAV_PAD ? e.cost * NAV_PAD_WEIGHT : e.cost;
+}
+
+// How many of the map's shortest walks pass near each node. Walks are grown out from many points across
+// the map; a node counts every spot reached through it. A pocket, like behind a counter or between a wall
+// and an object, carries only walks ending inside it.
+static void MeasureThrough(const NavMesh* mesh)
+{
+    int n = mesh->NodeCount();
+    g_reach.assign(n, 0.0f);
+    g_reachLo = g_reachHi = 0.0f;
+    std::vector<int> mains;
+    for (int v = 0; v < n; v++)
+        if (g_main >= 0 && g_part[v] == g_main) mains.push_back(v);
+    if (mains.size() < 50) return;
+
+    const int K = DEAD_SAMPLES / 16;
+    std::vector<float> through(n, 0.0f), top((size_t)n * K, 0.0f), cost(n);
+    std::vector<int> parent(n), size(n), order;
+    typedef std::pair<float, int> Item;
+    uint32_t seed = (uint32_t)n * 2654435761u;
+    for (int s = 0; s < DEAD_SAMPLES; s++)
+    {
+        seed = seed * 1664525u + 1013904223u;
+        int src = mains[(seed >> 8) % mains.size()];
+        std::fill(cost.begin(), cost.end(), 1e30f);
+        order.clear();
+        std::priority_queue<Item, std::vector<Item>, std::greater<Item>> q;
+        cost[src] = 0.0f;
+        parent[src] = -1;
+        q.push(Item(0.0f, src));
+        while (!q.empty())
+        {
+            Item it = q.top();
+            q.pop();
+            if (it.first > cost[it.second]) continue;
+            order.push_back(it.second);
+            int c;
+            const NavEdge* e = mesh->EdgesOf(it.second, c);
+            for (int k = 0; k < c; k++)
+            {
+                if (!Usable(mesh, e[k])) continue;
+                float nc = it.first + EdgeCost(e[k]);
+                if (nc < cost[e[k].to]) { cost[e[k].to] = nc; parent[e[k].to] = it.second; q.push(Item(nc, e[k].to)); }
+            }
+        }
+        for (int v : order) size[v] = 1;
+        for (int k = (int)order.size() - 1; k > 0; k--) size[parent[order[k]]] += size[order[k]];
+        // A walk starting inside a pocket makes the whole pocket look busy, so each node's busiest few are dropped
+        for (int v : order)
+        {
+            float x = (float)(size[v] - 1);
+            through[v] += x;
+            float* t = &top[(size_t)v * K];
+            if (x <= t[K - 1]) continue;
+            int j = K - 1;
+            while (j > 0 && t[j - 1] < x) { t[j] = t[j - 1]; j--; }
+            t[j] = x;
+        }
+    }
+    for (int v = 0; v < n; v++)
+    {
+        for (int j = 0; j < K; j++) through[v] -= top[(size_t)v * K + j];
+        through[v] /= (float)(DEAD_SAMPLES - K);
+    }
+
+    // Each node takes the busiest walk within a short stroll of it
+    std::vector<float> stroll(n, 1e30f);
+    std::vector<int> touched;
+    for (int a = 0; a < n; a++)
+    {
+        for (int t : touched) stroll[t] = 1e30f;
+        touched.clear();
+        std::priority_queue<Item, std::vector<Item>, std::greater<Item>> q;
+        stroll[a] = 0.0f;
+        touched.push_back(a);
+        q.push(Item(0.0f, a));
+        float best = 0.0f;
+        while (!q.empty())
+        {
+            Item it = q.top();
+            q.pop();
+            if (it.first > stroll[it.second]) continue;
+            if (through[it.second] > best) best = through[it.second];
+            int c;
+            const NavEdge* e = mesh->EdgesOf(it.second, c);
+            for (int k = 0; k < c; k++)
+            {
+                if (e[k].type != NAV_WALK || !Usable(mesh, e[k])) continue;
+                float nc = it.first + EdgeCost(e[k]);
+                if (nc > DEAD_STROLL || nc >= stroll[e[k].to]) continue;
+                if (stroll[e[k].to] >= 1e29f) touched.push_back(e[k].to);
+                stroll[e[k].to] = nc;
+                q.push(Item(nc, e[k].to));
+            }
+        }
+        g_reach[a] = best;
+    }
+
+    std::vector<float> sorted(g_reach);
+    std::sort(sorted.begin(), sorted.end());
+    float busy = sorted[(size_t)(0.75f * (n - 1))];
+    if (busy < 1.0f) return;
+    g_reachLo = DEAD_FULL * busy;
+    g_reachHi = DEAD_NONE * busy;
+}
+
+// 1 where nothing lies beyond a spot, 0 on the ways through the map
+static float DeadEnd(int node)
+{
+    if (node < 0 || node >= (int)g_reach.size() || !(g_reachHi > g_reachLo)) return 0.0f;
+    float r = g_reach[node];
+    if (r >= g_reachHi) return 0.0f;
+    if (r <= g_reachLo) return 1.0f;
+    return (g_reachHi - r) / (g_reachHi - g_reachLo);
+}
+
 static int Find(int* parent, int a)
 {
     while (parent[a] != a) a = parent[a] = parent[parent[a]];
@@ -263,6 +389,7 @@ int BrainSetMap(const NavMesh* mesh, const Vec3* spawns, const uint8_t* keys, in
     // Areas off the main part of the map, like spawn platforms left by a one-way drop, are headed for
     // from the closest point the main part has to them
     g_main = SplitParts(mesh, g_part);
+    MeasureThrough(mesh);
     for (int a = 0; a < g_poiCount && g_main >= 0; a++)
     {
         Poi& p = g_pois[a];
@@ -549,6 +676,8 @@ static bool NewLeg(BrainState& b, const NavMesh* mesh, const Vec3& pos, const Br
             // Roaming keeps to the floor: tops of objects and climbs count against a stretch
             if (mesh->BlastOf(u) >= 0) score -= 0.6f;
             if (hop[u]) score -= 0.4f;
+            // Stretches ending where nothing lies beyond, like behind a counter, lead nowhere
+            score -= DEAD_WEIGHT * DeadEnd(u);
             score -= Taken(v, o, count);
             if (score > bestScore) { bestScore = score; best = u; }
         }
@@ -728,9 +857,9 @@ bool BrainGoal(BrainState& b, const NavMesh* mesh, const Vec3& pos, const BrainO
         int roll = (int)(Rnd() % 100);
         if (roll < 30)
         {
+            // The new heading shapes the next stretch; the one being walked is finished first
             float a = Between(20, 60) * 0.0174533f;
             Turn(b.heading, Chance(50) ? a : -a);
-            b.hasGoal = false;
         }
         else if (roll < 40) b.spin = -b.spin;
     }

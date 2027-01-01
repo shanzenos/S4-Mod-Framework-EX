@@ -44,6 +44,7 @@ static const float DROP_LIFT      = 2160.0f;  // upward speed of a jump
 static const float DROP_SPEED     = 720.0f;   // run speed kept in the air, with some to spare
 static const float FALL_MIN_DROP  = 120.0f;   // drops deeper than this count as falls
 static const float BREAK_COST     = 1200.0f;  // extra cost of breaking through a destructible object
+static const float WALL_HUG_COST  = 0.3f;     // extra share of a step's cost onto a node with no open ground on any side
 static const int   MAX_GRID       = 256;
 
 namespace {
@@ -290,6 +291,30 @@ bool HopClear(const Collision& col, const Collision& bcol, const Vec3& a, const 
     return !col.HasSurfaceBetween(low.x, low.z, low.y + HEAD_MIN, top) && !bcol.HasSurfaceBetween(low.x, low.z, low.y + HEAD_MIN, top);
 }
 
+// Jumping from a to b: feet and head stay clear of walls and floors along a hop arc, so it neither runs into steps
+// on the way nor passes under a ramp or the bottom edge of a raised wall
+bool JumpBodyClear(const Collision& col, const Collision& bcol, const Vec3& a, const Vec3& b)
+{
+    const int steps = 8;
+    const float arc = 130.0f, feet = 20.0f, waist = 90.0f, head = 170.0f;
+    Vec3 prev = a;
+    for (int k = 1; k <= steps; k++)
+    {
+        float t = (float)k / steps;
+        Vec3 cur = { a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t + 4.0f * arc * t * (1.0f - t), a.z + (b.z - a.z) * t };
+        for (float h : { feet, head })
+        {
+            Vec3 p = { prev.x, prev.y + h, prev.z }, q = { cur.x, cur.y + h, cur.z };
+            if (col.Blocked(p, q) || bcol.Blocked(p, q)) return false;
+        }
+        // Passing beneath a ramp or floor; a low rail top the feet hop over is fine
+        if (col.HasSurfaceBetween(cur.x, cur.z, cur.y + waist, cur.y + head) ||
+            bcol.HasSurfaceBetween(cur.x, cur.z, cur.y + waist, cur.y + head)) return false;
+        prev = cur;
+    }
+    return true;
+}
+
 float EdgeCost(const Vec3& a, const Vec3& b, NavEdgeType type)
 {
     float d = Distance(a, b);
@@ -310,7 +335,7 @@ static float JumpOffRun(float depth)
 struct FileHeader { char magic[4]; uint32_t version; uint64_t stamp; uint32_t nodes, edges; };
 // Bump when builder constants change the graph; file names only carry the scene stamp
 #ifndef NAV_FILE_VERSION
-#define NAV_FILE_VERSION 19
+#define NAV_FILE_VERSION 21
 #endif
 const uint32_t FILE_VERSION = NAV_FILE_VERSION;
 
@@ -584,6 +609,7 @@ bool NavMesh::Build(const std::vector<Tri>& tris, const std::vector<Tri>& blasts
                                              col.HasSurfaceBetween(pb.x, pb.z, pb.y + HEAD_MIN, top) ||
                                              bcol.HasSurfaceBetween(pb.x, pb.z, pb.y + HEAD_MIN, top);
                                 if (under) continue;
+                                if (!JumpBodyClear(col, bcol, pa, pb)) continue;
                             }
                             if (score < bestScore[sector][0])
                             {
@@ -611,6 +637,20 @@ bool NavMesh::Build(const std::vector<Tri>& tris, const std::vector<Tri>& blasts
                         adj[a].push_back({ best[s][k], EdgeCost(pa, pb, type), type, {} });
                     }
             }
+
+    // Walking along a wall or through the edge of a doorway costs a little more than out in the open,
+    // so ways keep off walls and door frames where they can
+    std::vector<uint8_t> around(adj.size(), 0);
+    for (size_t a = 0; a < adj.size(); a++)
+    {
+        int walks = 0;
+        for (const NavEdge& e : adj[a])
+            if (e.type == NAV_WALK || e.type == NAV_BREAK) walks++;
+        around[a] = (uint8_t)std::min(walks, 8);
+    }
+    for (auto& list : adj)
+        for (NavEdge& e : list)
+            if (e.type == NAV_WALK) e.cost *= 1.0f + WALL_HUG_COST * (8 - around[e.to]) / 8.0f;
 
     first_.push_back(0);
     for (const auto& list : adj)
