@@ -50,9 +50,11 @@ static const uint32_t WJ_JUDGE_MS = 4000;    // an attempt older than this no lo
 static const uint32_t PAD_SKIP_CHANCE = 15;  // percent of routes that pass up a jump pad they could take
 static const float PAD_SKIP_WEIGHT = 4.0f;   // how much more a launch counts on those routes
 static const float FACE_NEAR     = 20.0f;    // closer than this across, the way to a waypoint is noise and the heading stays
-static const uint32_t NEAR_MS    = 800;      // this long within reach of a waypoint counts as reached, even without a clear way on
+static const uint32_t NEAR_MS    = 800;      // this long within reach of a waypoint ends any fast run, three times as long counts as reached
 static const uint32_t HOVER_MS   = 1200;     // this long over or under a waypoint without getting closer in height gives up on it
-static const float HOVER_CLOSE   = 40.0f;    // height gain that counts as getting closer
+static const float HOVER_CLOSE   = 40.0f;    // height change that counts as still moving
+static const float GOAL_NEAR     = 60.0f;    // this close to the goal itself counts as there
+static const float GOAL_NEAR_HEIGHT = 100.0f; // within this height of it
 static const uint32_t SPIN_MS    = 2000;     // length of the turning check
 static const float SPIN_TURN     = 12.5f;    // radians turned within it that count as turning on the spot, about two full turns
 static const float SPIN_MOVE     = 150.0f;   // while staying this close to where it started
@@ -567,8 +569,9 @@ static NavSteer Step(BotNavState& st, const NavMesh* mesh, const Vec3& pos, cons
     // above a fall's landing: that stretch is left out and the path made anew
     if (wpDist < ARRIVE_RADIUS && !inHeight && st.next > 0)
     {
+        // Rising or falling, such as mid-jump, keeps the timer from running
         float gapY = fabsf(foot.y - wp->pos.y);
-        if (!st.hoverAt || st.hoverNext != st.next || gapY < st.hoverGap - HOVER_CLOSE)
+        if (!st.hoverAt || st.hoverNext != st.next || fabsf(gapY - st.hoverGap) > HOVER_CLOSE)
         {
             st.hoverAt = now ? now : 1;
             st.hoverNext = st.next;
@@ -579,16 +582,18 @@ static NavSteer Step(BotNavState& st, const NavMesh* mesh, const Vec3& pos, cons
             s.leftOut = Avoid(st, mesh, now);
             s.gaveUp = true;
             st.hoverAt = 0;
-            st.path.clear();
             st.repathDue = true;
-            return s;
         }
     }
     else st.hoverAt = 0;
     // Near a waypoint the bot heads on to the next one only along a clear line, so it doesn't
     // cut into door frames and wall ends; otherwise it walks right up to this one first
-    if (wpDist < ARRIVE_RADIUS && inHeight &&
-        (last || wpDist < TIGHT_RADIUS || lingered || Clear(foot, st.path[st.next + 1].pos)))
+    // Lingering a long while still moves on, so a waypoint it can't quite touch doesn't hold it forever.
+    // Standing on the goal itself counts as there even when the last waypoint sits a little off it.
+    bool lingeredLong = st.nearAt && now - st.nearAt > NEAR_MS * 3;
+    bool onGoal = last && Horizontal(foot, goalFoot) < GOAL_NEAR && fabsf(foot.y - goalFoot.y) < GOAL_NEAR_HEIGHT;
+    if (onGoal || (wpDist < ARRIVE_RADIUS && inHeight &&
+        (last || wpDist < TIGHT_RADIUS || lingeredLong || Clear(foot, st.path[st.next + 1].pos))))
     {
         if (last)
         {
@@ -661,12 +666,16 @@ static NavSteer Step(BotNavState& st, const NavMesh* mesh, const Vec3& pos, cons
     }
     else Face(s, foot, to);
 
-    // Turned round and round on one spot: leave this stretch out, walk away from the spot and route anew
+    // Turned round and round on one spot: right by the goal it counts as there, otherwise it walks away from the spot and routes anew
     if (st.spinDue)
     {
         st.spinDue = false;
-        s.leftOut = Avoid(st, mesh, now);
         s.spun = true;
+        if (st.next + 1 >= st.path.size() && Horizontal(foot, goalFoot) < ARRIVE_RADIUS)
+        {
+            s.atGoal = true;
+            return s;
+        }
         PickSide(st, foot, s.dir);
         st.sideUntil = now + SIDE_MS;
         st.escapeUntil = 0;
@@ -759,6 +768,8 @@ static NavSteer Step(BotNavState& st, const NavMesh* mesh, const Vec3& pos, cons
     if (!breaking && !escaping && !siding && !s.attack) Leap(st, mesh, foot, s);
     if (!breaking && !escaping && !siding && !s.jump && st.stuckCount == 0 && !st.still) s.room = Room(st, foot, goalFoot, target, s.dir, now);
     else st.roomAt = 0;
+    // Circling a waypoint: no fast run, so it can slow down and step onto it
+    if (lingered) s.room = 0.0f;
     return s;
 }
 

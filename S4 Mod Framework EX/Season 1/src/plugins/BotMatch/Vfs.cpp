@@ -180,7 +180,7 @@ static bool DiskPath(const char* path, std::string& out)
     if (!(p.size() >= 2 && p[1] == ':'))
     {
         while (!p.empty() && p[0] == '\\') p.erase(0, 1);
-        // Installs use <game>\, <game>\resources\ or <game>\resources\resources\
+        // Installs use <game>\, <game>\resources\ or <game>\resources\resources\ folders
         const char* roots[] = { "", "resources\\", "resources\\resources\\" };
         for (const char* root : roots)
         {

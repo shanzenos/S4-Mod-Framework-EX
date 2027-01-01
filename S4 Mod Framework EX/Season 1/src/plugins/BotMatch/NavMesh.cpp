@@ -310,7 +310,7 @@ static float JumpOffRun(float depth)
 struct FileHeader { char magic[4]; uint32_t version; uint64_t stamp; uint32_t nodes, edges; };
 // Bump when builder constants change the graph; file names only carry the scene stamp
 #ifndef NAV_FILE_VERSION
-#define NAV_FILE_VERSION 18
+#define NAV_FILE_VERSION 19
 #endif
 const uint32_t FILE_VERSION = NAV_FILE_VERSION;
 
@@ -577,6 +577,13 @@ bool NavMesh::Build(const std::vector<Tri>& tris, const std::vector<Tri>& blasts
                                 if (bcol.Blocked({ pa.x, pa.y + 200, pa.z }, { pb.x, pb.y + 200, pb.z })) continue;
                                 // Climbs: arc must not cross a floor or ceiling
                                 if (NAV_ARC && dy > 200.0f && !JumpArcClear(col, bcol, pa, pb)) continue;
+                                // Nothing overhead at take-off or landing, such as a ramp the jump would pass under
+                                float top = std::max(pa.y, pb.y) + JUMP_UP;
+                                bool under = col.HasSurfaceBetween(pa.x, pa.z, pa.y + HEAD_MIN, top) ||
+                                             bcol.HasSurfaceBetween(pa.x, pa.z, pa.y + HEAD_MIN, top) ||
+                                             col.HasSurfaceBetween(pb.x, pb.z, pb.y + HEAD_MIN, top) ||
+                                             bcol.HasSurfaceBetween(pb.x, pb.z, pb.y + HEAD_MIN, top);
+                                if (under) continue;
                             }
                             if (score < bestScore[sector][0])
                             {
