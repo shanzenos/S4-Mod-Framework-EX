@@ -30,6 +30,8 @@ static Sight* g_readySight;
 static Sight* g_retiredSight;
 static Pivots g_currentPivots;
 static Pivots g_readyPivots;
+static std::vector<Vec3> g_currentBounds;   // lowest and highest corner of each destructible mesh
+static std::vector<Vec3> g_readyBounds;
 
 // Game thread only
 static std::vector<uint8_t> g_broken;   // per destructible mesh of the current map
@@ -238,9 +240,28 @@ static void Build(std::vector<std::string> scenes, unsigned generation)
         AddBoxes(*mesh, boxes, &body, wires);
     }
 
+    std::vector<Vec3> bounds(pivots.size() * 2);
+    for (size_t g = 0; g < pivots.size(); g++) { bounds[g * 2] = { 1e9f, 1e9f, 1e9f }; bounds[g * 2 + 1] = { -1e9f, -1e9f, -1e9f }; }
+    for (size_t k = 0; k < blasts.size() && k < blastMesh.size(); k++)
+    {
+        size_t g = (size_t)blastMesh[k];
+        if (g >= pivots.size()) continue;
+        Vec3& lo = bounds[g * 2];
+        Vec3& hi = bounds[g * 2 + 1];
+        for (const Vec3& v : { blasts[k].a, blasts[k].b, blasts[k].c })
+        {
+            lo.x = min(lo.x, v.x); lo.y = min(lo.y, v.y); lo.z = min(lo.z, v.z);
+            hi.x = max(hi.x, v.x); hi.y = max(hi.y, v.y); hi.z = max(hi.z, v.z);
+        }
+    }
+
     std::lock_guard<std::mutex> l(g_lock);
     if (generation != g_generation) { delete mesh; delete sight; return; }
-    if (mesh) { delete g_ready; g_ready = mesh; g_readyPivots.swap(pivots); }
+    if (mesh)
+    {
+        delete g_ready; g_ready = mesh; g_readyPivots.swap(pivots);
+        g_readyBounds.swap(bounds);
+    }
     delete g_readySight;
     g_readySight = sight;
     for (int t = 1; t <= 2; t++) { g_net[t] = nets[t]; g_netSet[t] = netSet[t]; }
@@ -278,6 +299,8 @@ void MapNavBegin()
     delete g_readySight; g_readySight = 0;
     g_currentPivots.clear();
     g_readyPivots.clear();
+    g_currentBounds.clear();
+    g_readyBounds.clear();
     for (int t = 1; t <= 2; t++) g_netSet[t] = false;
 }
 
@@ -310,6 +333,8 @@ const NavMesh* MapNavGet()
         g_current = g_ready; g_ready = 0;
         g_currentPivots.swap(g_readyPivots);
         g_readyPivots.clear();
+        g_currentBounds.swap(g_readyBounds);
+        g_readyBounds.clear();
         g_broken.assign(g_currentPivots.size(), 0);
         g_blastCheck = 0;
         g_blastLogged = false;
@@ -330,36 +355,86 @@ void MapNavUpdateBlasts(uint32_t now)
     if (!BlastPartsRead(parts)) return;
 
     std::vector<uint8_t> broken(g_currentPivots.size(), 0);
+    std::vector<uint8_t> found(g_currentPivots.size(), 0);
+    std::vector<uint8_t> taken(parts.size(), 0);
     int matched = 0;
     for (size_t g = 0; g < g_currentPivots.size(); g++)
     {
         // The closest level of the hierarchy with parts on it decides; the mesh is down when all those parts are
         for (const Vec3& p : g_currentPivots[g])
         {
-            int found = 0, down = 0;
-            for (const BlastPart& part : parts)
+            int hits = 0, down = 0;
+            for (size_t k = 0; k < parts.size(); k++)
             {
+                const BlastPart& part = parts[k];
                 float dx = part.pos.x - p.x, dy = part.pos.y - p.y, dz = part.pos.z - p.z;
                 if (dx * dx + dy * dy + dz * dz > NEAR_PART * NEAR_PART) continue;
-                found++;
+                hits++;
+                taken[k] = 1;
                 if (part.broken) down++;
             }
-            if (!found) continue;
+            if (!hits) continue;
             matched++;
-            broken[g] = down == found;
+            found[g] = 1;
+            broken[g] = down == hits;
             break;
         }
     }
+
+    // Meshes placed as stored have their parts somewhere on the mesh itself: each leftover part goes to the
+    // unmatched mesh it lies in whose middle is closest
+    const float IN_MESH = 50.0f;
+    std::vector<int> inside(g_currentPivots.size(), 0), down(g_currentPivots.size(), 0);
+    std::vector<size_t> looseAt;
+    if (g_currentBounds.size() == g_currentPivots.size() * 2)
+        for (size_t k = 0; k < parts.size(); k++)
+        {
+            if (taken[k]) continue;
+            const Vec3& q = parts[k].pos;
+            int best = -1;
+            float bestD = 0;
+            for (size_t g = 0; g < g_currentPivots.size(); g++)
+            {
+                if (found[g]) continue;
+                const Vec3& lo = g_currentBounds[g * 2];
+                const Vec3& hi = g_currentBounds[g * 2 + 1];
+                if (q.x < lo.x - IN_MESH || q.y < lo.y - IN_MESH || q.z < lo.z - IN_MESH ||
+                    q.x > hi.x + IN_MESH || q.y > hi.y + IN_MESH || q.z > hi.z + IN_MESH) continue;
+                float dx = q.x - (lo.x + hi.x) * 0.5f, dy = q.y - (lo.y + hi.y) * 0.5f, dz = q.z - (lo.z + hi.z) * 0.5f;
+                float d = dx * dx + dy * dy + dz * dz;
+                if (best < 0 || d < bestD) { best = (int)g; bestD = d; }
+            }
+            if (best < 0) { looseAt.push_back(k); continue; }
+            inside[best]++;
+            if (parts[k].broken) down[best]++;
+        }
+    for (size_t g = 0; g < g_currentPivots.size(); g++)
+        if (!found[g] && inside[g])
+        {
+            matched++;
+            broken[g] = down[g] == inside[g];
+        }
 
     if (!g_blastLogged && !parts.empty())
     {
         g_blastLogged = true;
         Log("blasts: %u parts, %d of %u meshes matched", (unsigned)parts.size(), matched, (unsigned)g_currentPivots.size());
+        for (size_t k = 0; k < looseAt.size() && k < 3; k++)
+        {
+            const Vec3& q = parts[looseAt[k]].pos;
+            Log("blasts: part at %.0f %.0f %.0f is on no mesh", q.x, q.y, q.z);
+        }
     }
     for (size_t g = 0; g < broken.size(); g++)
         if (g < g_broken.size() && broken[g] != g_broken[g])
         {
-            const Vec3& p = g_currentPivots[g][0];
+            Vec3 p = g_currentPivots[g].empty() ? Vec3{ 0, 0, 0 } : g_currentPivots[g][0];
+            if (g_currentBounds.size() == g_currentPivots.size() * 2)
+            {
+                const Vec3& lo = g_currentBounds[g * 2];
+                const Vec3& hi = g_currentBounds[g * 2 + 1];
+                p = { (lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f };
+            }
             Log("blasts: mesh %u at %.0f %.0f %.0f %s", (unsigned)g, p.x, p.y, p.z, broken[g] ? "broken" : "back");
         }
     g_broken.swap(broken);

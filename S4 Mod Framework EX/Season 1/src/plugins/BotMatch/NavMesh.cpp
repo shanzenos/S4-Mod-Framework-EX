@@ -9,9 +9,21 @@
 #include "NavMesh.h"
 #include "Sight.h"
 
-// Tunables in game units; NAV_CELL_SIZE / NAV_WALL_RADIUS overridable for NavTest variants
+// Tunables in game units; NAV_* overridable for NavTest variants
 #ifndef NAV_CELL_SIZE
 #define NAV_CELL_SIZE 150.0f
+#endif
+// Floor samples per cell when the cell center misses (1 = center only, 5 = center plus quarter-cell offsets)
+#ifndef NAV_OFFS
+#define NAV_OFFS 5
+#endif
+// Climb jumps must have a clear arc
+#ifndef NAV_ARC
+#define NAV_ARC 1
+#endif
+// Jump targets kept per direction sector
+#ifndef NAV_SLOTS
+#define NAV_SLOTS 2
 #endif
 #ifndef NAV_WALL_RADIUS
 #define NAV_WALL_RADIUS 60.0f
@@ -297,7 +309,10 @@ static float JumpOffRun(float depth)
 
 struct FileHeader { char magic[4]; uint32_t version; uint64_t stamp; uint32_t nodes, edges; };
 // Bump when builder constants change the graph; file names only carry the scene stamp
-const uint32_t FILE_VERSION = 13;
+#ifndef NAV_FILE_VERSION
+#define NAV_FILE_VERSION 18
+#endif
+const uint32_t FILE_VERSION = NAV_FILE_VERSION;
 
 // Crate and barrel tops are often smaller than the node spacing; each top without a node gets one at its middle
 void AddTopNodes(const std::vector<Tri>& tops, const Collision& col, const Collision& bcol, std::vector<Vec3>& nodes,
@@ -419,7 +434,7 @@ bool NavMesh::Build(const std::vector<Tri>& tris, const std::vector<Tri>& blasts
             // Ledges/stairs/doors can miss cell centres: try ±0.25 cell before dropping
             static const float OFF[5][2] = { { 0, 0 }, { 0.25f, 0 }, { -0.25f, 0 }, { 0, 0.25f }, { 0, -0.25f } };
             bool center = !floors.empty();
-            for (int o = 0; o < (center ? 1 : 5); o++)
+            for (int o = 0; o < (center ? 1 : NAV_OFFS); o++)
             {
                 float sx = x + OFF[o][0] * CELL_SIZE, sz = z + OFF[o][1] * CELL_SIZE;
                 if (o) col.Floors(sx, sz, floors);
@@ -501,6 +516,7 @@ bool NavMesh::Build(const std::vector<Tri>& tris, const std::vector<Tri>& blasts
     // Jumps and drops start from nodes missing a walk neighbour, one target per compass sector.
     // Deep drops reach farther out, with a running jump off the edge.
     int reach = (int)(DROP_REACH / CELL_SIZE) + 1;
+    std::vector<float> rise;
     for (int j = 0; j < h; j++)
         for (int i = 0; i < w; i++)
             for (int a : grid[(size_t)j * w + i])
@@ -531,15 +547,36 @@ bool NavMesh::Build(const std::vector<Tri>& tris, const std::vector<Tri>& blasts
                                 // Out over the edge at the upper level, then straight down with nothing in between
                                 Vec3 ha = { pa.x, pa.y + 200, pa.z }, hb = { pb.x, pa.y + 200, pb.z };
                                 if (col.Blocked(ha, hb) || bcol.Blocked(ha, hb)) continue;
+                                // Both shoulders clear too, so the way off doesn't graze a wall corner
+                                float sx = -(pb.z - pa.z) / run * WALL_RADIUS * 0.6f, sz = (pb.x - pa.x) / run * WALL_RADIUS * 0.6f;
+                                bool grazes = false;
+                                for (int side = -1; side <= 1 && !grazes; side += 2)
+                                {
+                                    Vec3 sa = { pa.x + sx * side, pa.y + 200, pa.z + sz * side };
+                                    Vec3 sb = { pb.x + sx * side, pa.y + 200, pb.z + sz * side };
+                                    grazes = col.Blocked(sa, sb) || bcol.Blocked(sa, sb);
+                                }
+                                if (grazes) continue;
                                 if (col.HasSurfaceBetween(pb.x, pb.z, pb.y + HEAD_MIN, pa.y + 200) ||
                                     bcol.HasSurfaceBetween(pb.x, pb.z, pb.y + HEAD_MIN, pa.y + 200)) continue;
+                                // No floor rises across the way out, such as a ramp over the landing the bot would walk up instead
+                                bool rises = false;
+                                int steps = (int)(run / (CELL_SIZE * 0.5f));
+                                for (int k = 1; k <= steps && !rises; k++)
+                                {
+                                    float t = k * CELL_SIZE * 0.5f / run;
+                                    col.Floors(pa.x + (pb.x - pa.x) * t, pa.z + (pb.z - pa.z) * t, rise);
+                                    for (float y : rise)
+                                        if (y > pa.y + KNEE_HEIGHT && y <= pa.y + HEAD_MAX) rises = true;
+                                }
+                                if (rises) continue;
                             }
                             else
                             {
                                 if (col.Blocked({ pa.x, pa.y + 200, pa.z }, { pb.x, pb.y + 200, pb.z })) continue;
                                 if (bcol.Blocked({ pa.x, pa.y + 200, pa.z }, { pb.x, pb.y + 200, pb.z })) continue;
                                 // Climbs: arc must not cross a floor or ceiling
-                                if (dy > 200.0f && !JumpArcClear(col, bcol, pa, pb)) continue;
+                                if (NAV_ARC && dy > 200.0f && !JumpArcClear(col, bcol, pa, pb)) continue;
                             }
                             if (score < bestScore[sector][0])
                             {
@@ -555,7 +592,7 @@ bool NavMesh::Build(const std::vector<Tri>& tris, const std::vector<Tri>& blasts
                             }
                         }
                 for (int s = 0; s < 8; s++)
-                    for (int k = 0; k < 2; k++)
+                    for (int k = 0; k < NAV_SLOTS; k++)
                     {
                         if (best[s][k] < 0) continue;
                         // A low wall along the edge is jumped over on the way down, and so is a gap too wide to step off into

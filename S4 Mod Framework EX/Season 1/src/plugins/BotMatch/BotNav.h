@@ -58,6 +58,18 @@ struct BotNavState
     uint64_t wjTry = 0;        // the wall jump last asked for
     uint64_t wjKey = 0;        // the wall jump wjFails counts for
     int wjFails = 0;
+    float heading[2] = { 0, 0 };   // last way it was steered, kept while the waypoint is nearly straight above or below
+    uint32_t nearAt = 0;       // when it came within reach of the current waypoint, 0 while further off
+    size_t nearNext = 0;
+    uint32_t hoverAt = 0;      // last time it got closer in height to a waypoint it stands right over or under, 0 for none
+    size_t hoverNext = 0;
+    float hoverGap = 0.0f;
+    float spinDir[2] = { 0, 0 };   // last move direction the caller sent along the path
+    uint32_t spinLast = 0;     // when that was sent
+    uint32_t spinAt = 0;       // start of the current turning check
+    Vec3 spinPos = { 0, 0, 0 };   // where that check started
+    float spinTurn = 0.0f;     // radians turned since then
+    bool spinDue = false;      // kept turning on one spot, the next step walks it away from there
 };
 
 struct NavSteer
@@ -73,6 +85,7 @@ struct NavSteer
     bool gaveUp = false;          // left the current stretch out of the path this step
     bool leftOut = false;         // that stretch held up bots so often that all bots leave it out for a while
     bool sidestep = false;        // started walking sideways out of a tight spot this step, dir points that way
+    bool spun = false;            // broke out of turning on one spot this step, dir points away from it
     bool flying = false;          // in the air off a jump pad, only steer toward dir
     bool launched = false;        // a jump pad launched the bot this step
     bool landed = false;          // came down from a jump pad this step
@@ -101,6 +114,10 @@ void NavBeginFrame(int searches);
 // pos and goal are actor positions in game units, now is a millisecond clock.
 // team keeps paths out of areas that kill that team, -1 ignores them.
 NavSteer NavStep(BotNavState& st, const NavMesh* mesh, const Vec3& pos, const Vec3& goal, uint32_t now, int team = -1);
+
+// The caller moved the bot along dir this step. True when it keeps turning round on one spot;
+// the next NavStep then walks it away from there and routes anew.
+bool NavMoved(BotNavState& st, const float* dir, const Vec3& pos, uint32_t now);
 
 // The jump pad the actor stands on, -1 for none
 int NavPadAt(const NavMesh* mesh, const Vec3& pos);

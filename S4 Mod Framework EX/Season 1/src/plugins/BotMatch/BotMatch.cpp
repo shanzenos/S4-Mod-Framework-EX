@@ -1707,6 +1707,7 @@ static bool BrainGoalFor(int i, const Fighter* f, int n, bool ffa, const NavMesh
     const char* why = b.why;
     const float* bp = f[i].pos;
     BrainSetSpread(RoomSpread());
+    BrainSetTeam(g_teamPlay && f[i].key < 8 ? (int)f[i].key : -1);
     bool ok = BrainGoal(b, mesh, { bp[0], bp[1], bp[2] }, o, count, same && w.atGoal, same && w.unreachable, now, goal);
     if ((b.mode != mode || b.why != why) && g_brainNotes < 150)
     {
@@ -1830,12 +1831,14 @@ static void NoteNav(int i, void* bot, const float* p, const BotNavState& nav, co
         BOT_LOG("bot %p launched by jump pad %d at %.0f %.0f %.0f, heading for %.0f %.0f %.0f", bot, nav.path[nav.next].pad, p[0], p[1], p[2], to.x, to.y, to.z);
     }
     if (s.landed) BOT_LOG("bot %p came down from a jump pad at %.0f %.0f %.0f", bot, p[0], p[1], p[2]);
-    if ((!s.escaped && !s.gaveUp && !s.sidestep) || g_navNotes[i] >= 40) return;
+    if ((!s.escaped && !s.gaveUp && !s.sidestep && !s.spun) || g_navNotes[i] >= 40) return;
     g_navNotes[i]++;
     Vec3 w = nav.next < nav.path.size() ? nav.path[nav.next].pos : nav.goalPos;
     int type = nav.next < nav.path.size() ? nav.path[nav.next].type : -1;
     BOT_LOG("bot %p held up at %.0f %.0f %.0f (state %d), %s; waypoint %u/%u at %.0f %.0f %.0f type %d, goal %.0f %.0f %.0f%s, move %.2f %.2f, stuck %d",
-            bot, p[0], p[1], p[2], ActionId(bot), s.gaveUp ? "routing around that stretch" : s.sidestep ? "barely moved, walking sideways" : "stepping aside",
+            bot, p[0], p[1], p[2], ActionId(bot),
+            s.spun ? "kept turning on the spot, walking away and routing anew" : s.gaveUp ? "routing around that stretch" :
+            s.sidestep ? "barely moved, walking sideways" : "stepping aside",
             (unsigned)nav.next, (unsigned)nav.path.size(), w.x, w.y, w.z, type, nav.goalPos.x, nav.goalPos.y, nav.goalPos.z,
             nav.complete ? "" : " (path falls short)", s.dir[0], s.dir[2], nav.stuckCount);
 }
@@ -3052,17 +3055,23 @@ static void SetupBrainMap(const NavMesh* mesh, DWORD now)
     __try { rounds = ((uint8_t (__fastcall*)(void*))0x45A860)(0) != 0; }
     __except (EXCEPTION_EXECUTE_HANDLER) {}
     Vec3 spawns[4 * MAX_POINTS];
+    uint8_t keys[4 * MAX_POINTS];
     int count = 0;
     for (uint32_t key = 0; key < 4; key++)
     {
         Point3 pts[MAX_POINTS], rots[MAX_POINTS];
         int k = AreaPoints(rounds ? ADDR_ROUND_POS : ADDR_SPAWN_POS, key, pts, rots);
-        for (int j = 0; j < k; j++) spawns[count++] = { pts[j][0], pts[j][1], pts[j][2] };
+        for (int j = 0; j < k; j++)
+        {
+            keys[count] = (uint8_t)key;
+            spawns[count++] = { pts[j][0], pts[j][1], pts[j][2] };
+        }
     }
     if (!count && g_brainTries < 5) return;
     int open = 0;
-    int areas = BrainSetMap(mesh, spawns, count, &open);
-    BOT_LOG("bots roam the map: %d spawn points in %d areas, %d of them can be walked to", count, areas, open);
+    int areas = BrainSetMap(mesh, spawns, keys, count, &open);
+    BOT_LOG("bots roam the map: %d spawn points in %d areas, %d of them can be walked to, %d only near them",
+            count, areas, open, BrainNearbyAreas());
 }
 
 // Running, cover, dodging and repositioning
@@ -4586,9 +4595,18 @@ static void WalkTo(int i, void* bot, const Fighter* f, int n, const NavMesh* mes
     else
     {
         if (!s.jump) Separate(i, f, n, s.dir);
-        ok = SendInput(bot, INPUT_MOVE, s.dir);
-        nav.walking = true;
-        RunInput(i, bot, s.dir, run && !s.jump && !s.atGoal, s.room, combat, now, ok, chase);
+        if (NavMoved(nav, s.dir, { bp[0], bp[1], bp[2] }, now))
+        {
+            // Stops turning on the spot, the next step walks it away from there
+            StandStill(bot);
+            nav.walking = false;
+        }
+        else
+        {
+            ok = SendInput(bot, INPUT_MOVE, s.dir);
+            nav.walking = true;
+            RunInput(i, bot, s.dir, run && !s.jump && !s.atGoal, s.room, combat, now, ok, chase);
+        }
     }
     if (ok && s.jump && g_swing[i].kind == SWING_NONE) ok = SendInput(bot, INPUT_JUMP, s.dir);
     if (ok && !switching && g_swing[i].kind == SWING_NONE && WantReload(i, bot, combat ? 0.5f : 1.0f, now))
@@ -5621,6 +5639,12 @@ static void DriveBots(void* local)
                     if (!ok) { BOT_LOG("input faulted, dropping bot %p", bot); g_bots[i] = 0; }
                     continue;
                 }
+                else if (!s.flying && NavMoved(nav, s.dir, { bp[0], bp[1], bp[2] }, now))
+                {
+                    dash = false;
+                    StandStill(bot);
+                    nav.walking = false;
+                }
                 else
                 {
                     if (s.flying) dash = false;
@@ -5952,6 +5976,12 @@ static void CalmBots(void* local)
             continue;
         }
         if (!s.jump && !s.flying) Separate(i, f, n, s.dir);
+        if (!s.flying && NavMoved(nav, s.dir, { p[0], p[1], p[2] }, now))
+        {
+            nav.walking = false;
+            StandStill(bot);
+            continue;
+        }
         SendInput(bot, INPUT_MOVE, s.dir);
         nav.walking = true;
         if (s.jump) SendInput(bot, INPUT_JUMP, s.dir);

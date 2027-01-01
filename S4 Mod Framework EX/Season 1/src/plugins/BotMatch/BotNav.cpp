@@ -49,6 +49,14 @@ static const float WJ_TAKEOFF_HEIGHT = 100.0f;
 static const uint32_t WJ_JUDGE_MS = 4000;    // an attempt older than this no longer counts against the jump
 static const uint32_t PAD_SKIP_CHANCE = 15;  // percent of routes that pass up a jump pad they could take
 static const float PAD_SKIP_WEIGHT = 4.0f;   // how much more a launch counts on those routes
+static const float FACE_NEAR     = 20.0f;    // closer than this across, the way to a waypoint is noise and the heading stays
+static const uint32_t NEAR_MS    = 800;      // this long within reach of a waypoint counts as reached, even without a clear way on
+static const uint32_t HOVER_MS   = 1200;     // this long over or under a waypoint without getting closer in height gives up on it
+static const float HOVER_CLOSE   = 40.0f;    // height gain that counts as getting closer
+static const uint32_t SPIN_MS    = 2000;     // length of the turning check
+static const float SPIN_TURN     = 12.5f;    // radians turned within it that count as turning on the spot, about two full turns
+static const float SPIN_MOVE     = 150.0f;   // while staying this close to where it started
+static const uint32_t SPIN_GAP_MS = 300;     // a longer break from moving along the path starts the check over
 
 static float Horizontal(const Vec3& a, const Vec3& b)
 {
@@ -410,6 +418,8 @@ static NavSteer Step(BotNavState& st, const NavMesh* mesh, const Vec3& pos, cons
         st.stuckAt = now + STUCK_MS;
         st.quickAt = 0;
         st.escapeUntil = 0;
+        st.nearAt = 0;
+        st.hoverAt = 0;
     }
 
     bool check = Elapsed(now, st.stuckAt);
@@ -546,10 +556,39 @@ static NavSteer Step(BotNavState& st, const NavMesh* mesh, const Vec3& pos, cons
     bool inHeight = wp->type == NAV_WALK || wp->type == NAV_BREAK ||
                     fabsf(foot.y - wp->pos.y) < (wp->type == NAV_WALLJUMP ? WJ_HEIGHT : ARRIVE_HEIGHT);
     float wpDist = Horizontal(foot, wp->pos);
+    // Circling close to a waypoint it must walk right up to, such as after a fast run: counts as reached after a moment
+    if (wpDist < ARRIVE_RADIUS && inHeight)
+    {
+        if (!st.nearAt || st.nearNext != st.next) { st.nearAt = now ? now : 1; st.nearNext = st.next; }
+    }
+    else st.nearAt = 0;
+    bool lingered = st.nearAt && now - st.nearAt > NEAR_MS;
+    // Right over or under a waypoint out of height without getting any closer, such as standing on a ramp
+    // above a fall's landing: that stretch is left out and the path made anew
+    if (wpDist < ARRIVE_RADIUS && !inHeight && st.next > 0)
+    {
+        float gapY = fabsf(foot.y - wp->pos.y);
+        if (!st.hoverAt || st.hoverNext != st.next || gapY < st.hoverGap - HOVER_CLOSE)
+        {
+            st.hoverAt = now ? now : 1;
+            st.hoverNext = st.next;
+            st.hoverGap = gapY;
+        }
+        else if (now - st.hoverAt > HOVER_MS)
+        {
+            s.leftOut = Avoid(st, mesh, now);
+            s.gaveUp = true;
+            st.hoverAt = 0;
+            st.path.clear();
+            st.repathDue = true;
+            return s;
+        }
+    }
+    else st.hoverAt = 0;
     // Near a waypoint the bot heads on to the next one only along a clear line, so it doesn't
     // cut into door frames and wall ends; otherwise it walks right up to this one first
     if (wpDist < ARRIVE_RADIUS && inHeight &&
-        (last || wpDist < TIGHT_RADIUS || Clear(foot, st.path[st.next + 1].pos)))
+        (last || wpDist < TIGHT_RADIUS || lingered || Clear(foot, st.path[st.next + 1].pos)))
     {
         if (last)
         {
@@ -570,6 +609,8 @@ static NavSteer Step(BotNavState& st, const NavMesh* mesh, const Vec3& pos, cons
         st.jumped = false;
         st.escapes = 0;
         st.wjAt = 0;
+        st.nearAt = 0;
+        st.hoverAt = 0;
         wp = &st.path[st.next];
     }
 
@@ -612,7 +653,26 @@ static NavSteer Step(BotNavState& st, const NavMesh* mesh, const Vec3& pos, cons
     // in between, otherwise it walks round by the waypoint first. A launch waits for its pad, so it walks onto that.
     bool padNext = wp->type == NAV_PAD && wp->pad >= 0 && wp->pad < mesh->PadCount();
     bool target = !padNext && st.complete && st.next + 1 >= st.path.size() && Clear(foot, goalFoot);
-    Face(s, foot, padNext ? mesh->Pad(wp->pad).box.center : target ? goalFoot : wp->pos);
+    Vec3 to = padNext ? mesh->Pad(wp->pad).box.center : target ? goalFoot : wp->pos;
+    if (Horizontal(foot, to) < FACE_NEAR && (st.heading[0] != 0.0f || st.heading[1] != 0.0f))
+    {
+        s.dir[0] = st.heading[0];
+        s.dir[2] = st.heading[1];
+    }
+    else Face(s, foot, to);
+
+    // Turned round and round on one spot: leave this stretch out, walk away from the spot and route anew
+    if (st.spinDue)
+    {
+        st.spinDue = false;
+        s.leftOut = Avoid(st, mesh, now);
+        s.spun = true;
+        PickSide(st, foot, s.dir);
+        st.sideUntil = now + SIDE_MS;
+        st.escapeUntil = 0;
+        st.stuckCount = 0;
+        st.repathDue = true;
+    }
 
     // Held up against a wall: step aside into open space for a moment, and after a few tries
     // leave that stretch out of the path. Only hits ahead when no way around is open.
@@ -707,7 +767,35 @@ NavSteer NavStep(BotNavState& st, const NavMesh* mesh, const Vec3& pos, const Ve
     st.team = team;
     NavSteer s = Step(st, mesh, pos, goal, now);
     st.attacked = s.attack;
+    if (s.dir[0] != 0.0f || s.dir[2] != 0.0f) { st.heading[0] = s.dir[0]; st.heading[1] = s.dir[2]; }
     return s;
+}
+
+bool NavMoved(BotNavState& st, const float* dir, const Vec3& pos, uint32_t now)
+{
+    float len = sqrtf(dir[0] * dir[0] + dir[2] * dir[2]);
+    if (!(len >= 0.01f)) return false;
+    float x = dir[0] / len, z = dir[2] / len;
+    if (!st.spinLast || now - st.spinLast > SPIN_GAP_MS || now - st.spinAt > SPIN_MS || Horizontal(pos, st.spinPos) > SPIN_MOVE)
+    {
+        st.spinAt = now;
+        st.spinPos = pos;
+        st.spinTurn = 0.0f;
+    }
+    else
+    {
+        float dot = x * st.spinDir[0] + z * st.spinDir[1];
+        st.spinTurn += acosf(dot > 1.0f ? 1.0f : dot < -1.0f ? -1.0f : dot);
+    }
+    st.spinDir[0] = x;
+    st.spinDir[1] = z;
+    st.spinLast = now ? now : 1;
+    if (st.spinTurn < SPIN_TURN) return false;
+    st.spinAt = now;
+    st.spinPos = pos;
+    st.spinTurn = 0.0f;
+    st.spinDue = true;
+    return true;
 }
 
 int NavPadAt(const NavMesh* mesh, const Vec3& pos)
