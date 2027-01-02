@@ -204,6 +204,7 @@ enum { PLAN_NONE, PLAN_FLEE, PLAN_RUSH, PLAN_RETREAT, PLAN_BURST, PLAN_BOMB, PLA
 struct Move
 {
     DWORD runAskAt, runTryAt, jumpRunAt, periodEnd;
+    DWORD runStartAt, roomLowAt;     // when the current run began, and since when too little way is left for it
     bool periodRun, periodHunt;
     int plan;
     DWORD planUntil, lowRollAt, retreatRollAt, wallRollAt, rageRollAt, crowdRollAt;
@@ -3155,6 +3156,8 @@ static const float WALL_JUMP_SP = 20.0f;
 static const float STUN_BREAK_SP = 90.0f;
 static const float RUN_ROOM = 350.0f;         // straight clear way ahead a fast run needs to start
 static const float RUN_ROOM_KEEP = 180.0f;    // a run ends when less is left, before the bend
+static const DWORD RUN_DIP_MS = 150;          // a run carries on through a dip in the way ahead this short
+static const DWORD RUN_RETRY_MS = 600;        // a run cut short by the way ahead waits this long to start again
 static const float JUMP_RUN_ROOM = 520.0f;
 static const float DODGE_RANGE = 260.0f;
 static const float COVER_RANGE = 900.0f;
@@ -3165,6 +3168,7 @@ static const char* const PLAN_NAME[] = { "none", "flee", "go all in", "retreat",
                                          "get to cover" };
 static int g_moveNotes;
 static int g_runNotes;
+static int g_shortRunNotes;
 
 static float ActorFloat(void* actor, int off, float fail)
 {
@@ -3630,9 +3634,23 @@ static void RunInput(int i, void* bot, const float* dir, bool run, float room, b
     int st = ActionId(bot);
     if (run && room < (st == STATE_FASTRUN ? RUN_ROOM_KEEP : chase ? CHASE_RUN_ROOM : RUN_ROOM))
     {
-        run = false;
-        if (st == STATE_FASTRUN) mv.runTryAt = now + 300;
+        // A running bot keeps going through a moment's dip in the way ahead, only a lasting one ends the run
+        if (st == STATE_FASTRUN && !mv.roomLowAt) mv.roomLowAt = now ? now : 1;
+        if (st != STATE_FASTRUN || now - mv.roomLowAt >= RUN_DIP_MS)
+        {
+            run = false;
+            if (st == STATE_FASTRUN)
+            {
+                mv.runTryAt = now + RUN_RETRY_MS;
+                if (mv.runStartAt && now - mv.runStartAt < 600 && g_shortRunNotes < 20)
+                {
+                    g_shortRunNotes++;
+                    BOT_LOG("bot %p run cut short after %lu ms, %.0f way left", bot, now - mv.runStartAt, room);
+                }
+            }
+        }
     }
+    else mv.roomLowAt = 0;
     // Out of SP the run ends, as it does for players
     if (run && st == STATE_FASTRUN && BotSp(i, bot, now) <= 0.0f)
     {
@@ -3642,6 +3660,8 @@ static void RunInput(int i, void* bot, const float* dir, bool run, float room, b
     if (!run)
     {
         mv.jumpRunAt = 0;
+        mv.roomLowAt = 0;
+        mv.runStartAt = 0;
         if (st == STATE_FASTRUN) { ok = SendInput(bot, INPUT_FASTRUN_END, (float*)dir); if (ok) ok = SendInput(bot, INPUT_MOVE, (float*)dir); }
         return;
     }
@@ -3683,6 +3703,7 @@ static void RunInput(int i, void* bot, const float* dir, bool run, float room, b
         return;
     }
     ok = SendInput(bot, INPUT_FASTRUN, (float*)dir);
+    mv.runStartAt = now ? now : 1;
     if (g_runNotes < 20) { g_runNotes++; NoteMove(i, bot, "fast run", now); }
 }
 
@@ -3760,6 +3781,77 @@ static void NoteHurt(int i, void* bot, uint32_t from)
     }
     mv.hurtAt = now ? now : 1;
     if (ActionId(bot) == STATE_STUN) mv.stunHitAt = mv.hurtAt;
+}
+
+// Another fighter right over or under this one
+static const float CROWD_REACH = 70.0f;
+static const DWORD CROWD_MS = 300;
+static int Overlapping(int i, const Fighter* f, int n)
+{
+    const float* p = f[i].pos;
+    int best = -1;
+    float bestD = CROWD_REACH * CROWD_REACH;
+    for (int j = 0; j < n; j++)
+    {
+        if (j == i || !f[j].actor || !f[j].up) continue;
+        float dx = f[j].pos[0] - p[0], dz = f[j].pos[2] - p[2], dy = fabsf(p[1] - f[j].pos[1]);
+        float d = dx * dx + dz * dz;
+        if (d >= bestD || dy < 40.0f || dy > 260.0f) continue;
+        best = j;
+        bestD = d;
+    }
+    return best;
+}
+
+// Fighting on top of or under someone: dodges clear of them, walks off without the SP for it
+static bool CrowdDodge(int i, void* bot, const Fighter* f, int n, DWORD now, bool& ok)
+{
+    Unstick& u = g_unstick[i];
+    bool combat = g_target[i] || g_swing[i].kind != SWING_NONE || g_melee[i].move != MV_NONE;
+    int other = combat && !u.offUntil ? Overlapping(i, f, n) : -1;
+    if (other < 0) { u.crowdSince = 0; return false; }
+    if (!u.crowdSince) { u.crowdSince = now; return false; }
+    if (now - u.crowdSince < CROWD_MS || !Due(now, u.crowdAt)) return false;
+    int st = ActionId(bot);
+    if (st == STATE_AIRBORNE) return false;
+    const float* p = f[i].pos;
+    float ax = p[0] - f[other].pos[0], az = p[2] - f[other].pos[2];
+    float len = sqrtf(ax * ax + az * az);
+    float a = len < 5.0f ? (Rand() % 6283) / 1000.0f : atan2f(az, ax);
+    // Straight away first, then either side
+    float turns[3] = { 0.0f, 1.57f, -1.57f }, dir[3] = { cosf(a), 0.0f, sinf(a) };
+    bool clear = false;
+    for (int k = 0; k < 3 && !clear; k++)
+    {
+        float x = cosf(a + turns[k]), z = sinf(a + turns[k]);
+        if (DropAt(p, x, z, DODGE_REACH)) continue;
+        dir[0] = x; dir[2] = z;
+        clear = true;
+    }
+    DropActions(i, bot, now);
+    g_aim[i].at = 0;
+    u.crowdSince = 0;
+    u.crowdAt = now + 900;
+    const char* where = p[1] > f[other].pos[1] ? "on top of" : "under";
+    if (clear && (st == STATE_NORMAL || st == STATE_MOVING) && EnoughSp(i, bot, DODGE_SP, now))
+    {
+        // A left dodge moves to the left of where the actor faces
+        float face[3] = { dir[2], 0.0f, -dir[0] };
+        FaceDir(bot, face);
+        NoteMove(i, bot, "dodge clear of a stacked fighter", now);
+        ok = SendInput(bot, INPUT_DODGE_LEFT, face);
+        SpendSp(i, bot, DODGE_SP, now);
+        g_move[i].dodgeAt = now + 1200 + Rand() % 800;
+        BOT_LOG("bot %p fighting %s %p, dodging clear", bot, where, f[other].actor);
+        return true;
+    }
+    memcpy(u.offDir, dir, sizeof(dir));
+    u.offUntil = now + 700;
+    u.jumpAt = now;
+    g_botNav[i] = BotNavState();
+    BOT_LOG("bot %p fighting %s %p, walking clear", bot, where, f[other].actor);
+    StepOff(i, bot, f, n, now);
+    return true;
 }
 
 // Reacts to danger before anything else: breaks out of stuns, dodges melee, crouches behind cover,
@@ -5280,6 +5372,8 @@ static void DriveBots(void* local)
         g_senseNotes = 0;
         g_meleeNotes = 0;
         g_moveNotes = 0;
+        g_runNotes = 0;
+        g_shortRunNotes = 0;
         g_teamNotes = 0;
         memset(g_traffic, 0, sizeof(g_traffic));
         for (int i = 0; i < MAX_BOTS; i++)
@@ -5356,6 +5450,11 @@ static void DriveBots(void* local)
             continue;
         }
         if (!ok) { BOT_LOG("input faulted, dropping bot %p", bot); g_bots[i] = 0; continue; }
+        if (CrowdDodge(i, bot, f, n, now, ok))
+        {
+            if (!ok) { BOT_LOG("input faulted, dropping bot %p", bot); g_bots[i] = 0; }
+            continue;
+        }
         // Any bot with SP may take wall jumps; paths only include quick ones
         nav.wallJumps = BotSp(i, bot, now) >= WALL_JUMP_SP + 30.0f;
         if (g_swing[i].kind != SWING_NONE)

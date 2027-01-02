@@ -335,7 +335,7 @@ static float JumpOffRun(float depth)
 struct FileHeader { char magic[4]; uint32_t version; uint64_t stamp; uint32_t nodes, edges; };
 // Bump when builder constants change the graph; file names only carry the scene stamp
 #ifndef NAV_FILE_VERSION
-#define NAV_FILE_VERSION 21
+#define NAV_FILE_VERSION 22
 #endif
 const uint32_t FILE_VERSION = NAV_FILE_VERSION;
 

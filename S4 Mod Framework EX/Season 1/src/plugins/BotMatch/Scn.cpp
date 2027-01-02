@@ -155,6 +155,13 @@ static void WorldMatrix(const Scene& scene, const Node& node, float* out, bool s
         memcpy(out, t, sizeof(t));
         n = p;
     }
+    // The scene's root group places every top-level node, some maps scale the whole scene with it
+    if (!scene.nodes.empty() && n != &scene.nodes[0])
+    {
+        float t[16];
+        Multiply(out, scene.nodes[0].m, t);
+        memcpy(out, t, sizeof(t));
+    }
 }
 
 static Vec3 Transform(const float* m, float x, float y, float z)

@@ -118,7 +118,7 @@ struct Gun
 enum { SWING_NONE, SWING_HEAVY, SWING_RIGHT, SWING_FIRE };
 
 // Checks for bots out of HP but stuck in the air, or standing on someone
-struct Unstick { DWORD checkAt, stackSince, deadSince, deadAt; float lastY; DWORD offUntil, jumpAt; float offDir[3]; int offTries; };
+struct Unstick { DWORD checkAt, stackSince, deadSince, deadAt; float lastY; DWORD offUntil, jumpAt; float offDir[3]; int offTries; DWORD crowdSince, crowdAt; };
 // Walks between nearby spots while fighting is over
 struct Roam { bool going; Vec3 goal; DWORD until; };
 // What each bot knows of its enemies: the one it watches, where and when it last saw it, which way it went
